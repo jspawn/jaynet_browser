@@ -1,0 +1,27 @@
+diff --git a/crates/h5i-browser/src/ipc.rs b/crates/h5i-browser/src/ipc.rs
+index b6a57ef..ab63594 100644
+--- a/crates/h5i-browser/src/ipc.rs
++++ b/crates/h5i-browser/src/ipc.rs
+@@ -1016,12 +1016,6 @@ impl Desk {
+ 
+ // ── starting the renderer ────────────────────────────────────────────────────
+ 
+-/// The subcommand `h5i` hides the engine behind. The broker re-execs the binary
+-/// it is already running, so there is no second file to find, no version skew
+-/// between the halves, and no path to get wrong.
+-#[cfg(unix)]
+-const ENGINE_SUBCOMMAND: &str = "__engine";
+-
+ /// The flag that tells the child it is the renderer. Hidden, and not an
+ /// interface: nobody types it, and `h5i browser open` is unchanged.
+ pub const RENDERER_FLAG: &str = "--brokered";
+@@ -1079,7 +1073,8 @@ pub fn spawn_renderer(
+         .map_err(|e| H5iError::Metadata(format!("the broker socket could not be made: {e}")))?;
+ 
+     let mut command = Command::new(exe);
+-    command.arg(ENGINE_SUBCOMMAND).arg(RENDERER_FLAG);
++    // The standalone executable already dispatches directly to the engine.
++    command.arg(RENDERER_FLAG);
+     command.args(argv.iter().skip(1));
+     // The socket arrives as the renderer's standard input. An inherited
+     // descriptor rather than a path or a port: there is nothing on the machine
