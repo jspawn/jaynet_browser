@@ -1,11 +1,119 @@
+diff --git a/crates/h5i-browser/src/cli.rs b/crates/h5i-browser/src/cli.rs
+index 615e6c9..8775a7e 100644
+--- a/crates/h5i-browser/src/cli.rs
++++ b/crates/h5i-browser/src/cli.rs
+@@ -997,9 +997,10 @@ struct ViewArgs {
+     #[arg(long = "font-dir", value_name = "PATH")]
+     font_dirs: Vec<PathBuf>,
+
+-    /// Most lines of outline to emit.
+-    #[arg(long, default_value_t = 500)]
+-    max_snapshot_lines: usize,
++    /// Line budget. Defaults to 500 for outlines and 16384 for open's
++    /// plain text (including the JSON text field). An explicit limit sets both.
++    #[arg(long)]
++    max_snapshot_lines: Option<usize>,
+
+     /// Run the page's own JavaScript. *Limited preview*. See the README for
+     /// what is and is not implemented.
+@@ -1420,7 +1421,7 @@ fn factory_for(half: &Half, net: &NetArgs, view: &ViewArgs) -> Result<PageFactor
+             width: view.width,
+             height: view.height,
+             scale: view.scale,
+-            max_snapshot_lines: view.max_snapshot_lines,
++            max_snapshot_lines: view.max_snapshot_lines.unwrap_or(500),
+             script: view.script,
+             script_budget: (view.script_seconds > 0)
+                 .then(|| std::time::Duration::from_secs(view.script_seconds)),
+@@ -2597,6 +2598,7 @@ fn open(
+             as_text,
+             as_json,
+             targets.len() > 1,
++            view.max_snapshot_lines.unwrap_or(16_384),
+         ) {
+             Ok(Some(payload)) => results.push(payload),
+             Ok(None) => {}
+@@ -2640,8 +2642,8 @@ fn one_page(
+     as_text: bool,
+     as_json: bool,
+     label: bool,
++    text_lines: usize,
+ ) -> Result<Option<serde_json::Value>, H5iError> {
+-    let snapshot = page.snapshot();
+
+     let screenshot_bytes = match &screenshot {
+         Some(path) => {
+@@ -2653,11 +2655,14 @@ fn one_page(
+     };
+
+     if as_json {
++        let snapshot = page.snapshot();
++        let (text, truncated) = page.text_with_limit(text_lines);
+         let payload = serde_json::json!({
+             "url": snapshot.url,
+             "title": snapshot.title,
+             "snapshot": snapshot,
+-            "text": page.text(),
++            "text": text,
++            "text_truncated": truncated,
+             "requests": records,
+             // Machine-readable forms of what the snapshot says in prose, so a
+             // caller aggregating across many pages does not have to parse
+@@ -2695,13 +2700,17 @@ fn one_page(
+     // Which page this is, when there is more than one. Without it a batch of
+     // outlines runs together and the second page looks like more of the first.
+     if label {
+-        println!("=== {}", snapshot.url);
++        println!("=== {}", page.url());
+     }
+     if as_text {
+         // Fenced like every other read of a page.
+-        println!("{}", crate::snapshot::fenced(&page.text()));
++        let (text, truncated) = page.text_with_limit(text_lines);
++        println!("{}", crate::snapshot::fenced(&text));
++        if truncated {
++            eprintln!("h5i-browser: text truncated at {text_lines} lines for {}. Increase --max-snapshot-lines to read more.", page.url());
++        }
+     } else {
+-        print!("{}", snapshot.render());
++        print!("{}", page.snapshot().render());
+     }
+
+     // The request log is the point of this engine, so it is printed by default
+diff --git a/crates/h5i-browser/src/engine.rs b/crates/h5i-browser/src/engine.rs
+index 4bfda56..e7cb3b1 100644
+--- a/crates/h5i-browser/src/engine.rs
++++ b/crates/h5i-browser/src/engine.rs
+@@ -2618,13 +2618,17 @@ impl Page {
+         // owned strings plus a ref list plus the engine notes, every one of
+         // which was built here and thrown away. The words come out the same;
+         // `plain_text_reads_what_the_outline_reads` is what says so.
+-        crate::read_ir::ReadTree::capture(
++        self.text_with_limit(self.options.max_snapshot_lines).0
++    }
++
++    pub(crate) fn text_with_limit(&self, lines: usize) -> (String, bool) {
++        let tree = crate::read_ir::ReadTree::capture(
+             &self.doc.borrow(),
+             self.url.as_str(),
+-            self.options.max_snapshot_lines,
++            lines,
+             self.ran_scripts,
+-        )
+-        .plain_text()
++        );
++        (tree.plain_text(), tree.truncated())
+     }
+ }
+
 diff --git a/crates/h5i-browser/src/ipc.rs b/crates/h5i-browser/src/ipc.rs
 index b6a57ef..ab63594 100644
 --- a/crates/h5i-browser/src/ipc.rs
 +++ b/crates/h5i-browser/src/ipc.rs
 @@ -1016,12 +1016,6 @@ impl Desk {
- 
+
  // ── starting the renderer ────────────────────────────────────────────────────
- 
+
 -/// The subcommand `h5i` hides the engine behind. The broker re-execs the binary
 -/// it is already running, so there is no second file to find, no version skew
 -/// between the halves, and no path to get wrong.
@@ -17,7 +125,7 @@ index b6a57ef..ab63594 100644
  pub const RENDERER_FLAG: &str = "--brokered";
 @@ -1079,7 +1073,8 @@ pub fn spawn_renderer(
          .map_err(|e| H5iError::Metadata(format!("the broker socket could not be made: {e}")))?;
- 
+
      let mut command = Command::new(exe);
 -    command.arg(ENGINE_SUBCOMMAND).arg(RENDERER_FLAG);
 +    // The standalone executable already dispatches directly to the engine.

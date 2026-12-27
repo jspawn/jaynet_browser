@@ -1,5 +1,0 @@
-# Read by `h5i app` (extract, check, prove, mutate, doctor).
-
-[extract]
-crate = "."
-start-from = ["write", "slice::put_str", "slice::put_key", "slice::put_dec"]

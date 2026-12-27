@@ -1,0 +1,20 @@
+JayNet Browser
+
+Includes modified portions of H5i v0.5.7, distributed under the Apache
+License, Version 2.0. See LICENSE for the full license text.
+
+Upstream source
+https://github.com/nocompiler-dev/h5i/tree/2477f02ca2eef030b20e6193e68d8a9d490fe858
+
+JayNet adaptations
+- src/browser.rs and src/capture_proxy.rs adapt the Chromium CLI and
+  proxy worker to named browser sessions and metadata-only receipts.
+- src/session.rs and src/control.rs adapt the registry, confinement
+  metadata and control lock from h5i-core.
+- src/policy.rs adapts address classification from h5i-browser.
+- src/output.rs adapts text filtering and redaction from h5i-core,
+  h5i-error and h5i-browser.
+- src/receipts.rs implements the request log format from h5i-wire.
+
+The separate research patch targets nocompiler-dev/h5i-browser revision
+8d783488da8a558f7e277bb3ec44d989e909c9a1, also licensed under Apache-2.0.

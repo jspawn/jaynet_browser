@@ -1,0 +1,105 @@
+//! Adapted for JayNet Browser from H5i v0.5.7 (Apache-2.0). See NOTICE.
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Holder {
+    Agent,
+    Human,
+}
+
+impl Holder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Holder::Agent => "agent",
+            Holder::Human => "human",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Control {
+    pub holder: Holder,
+    pub since: String,
+    #[serde(default)]
+    pub needs_resnapshot: bool,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Control {
+            holder: Holder::Agent,
+            since: now(),
+            needs_resnapshot: false,
+        }
+    }
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+pub const CONTROL_JSON: &str = "control.json";
+
+fn path(env_dir: &Path) -> PathBuf {
+    env_dir.join(CONTROL_JSON)
+}
+
+pub fn read(env_dir: &Path) -> Control {
+    std::fs::read(path(env_dir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn snapshotted(env_dir: &Path) -> Result<Control, anyhow::Error> {
+    let mut c = read(env_dir);
+
+    if read(env_dir).holder == Holder::Human {
+        return Ok(read(env_dir));
+    }
+    c.needs_resnapshot = false;
+    let tmp = env_dir.join(format!(".control-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&c)?)?;
+    std::fs::rename(tmp, path(env_dir))?;
+    Ok(c)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Allowed,
+    HeldByHuman,
+    NeedsResnapshot,
+}
+
+impl Verdict {
+    pub fn explain(&self) -> Option<String> {
+        match self {
+            Verdict::Allowed => None,
+            Verdict::HeldByHuman => Some(
+                "browser control is held by a human — automation is paused. \
+                 Wait, or ask them to hand it back (`jaynet-browser browser status` shows who holds it)."
+                    .into(),
+            ),
+
+            Verdict::NeedsResnapshot => Some(
+                "control was handed back after a human used the browser, so the page may have \
+                 moved: every @ref from your last snapshot is stale. Re-snapshot before acting \
+                 (`jaynet-browser browser snapshot --session <name>`)."
+                    .into(),
+            ),
+        }
+    }
+}
+
+pub fn check(env_dir: &Path, mutating: bool) -> Verdict {
+    let c = read(env_dir);
+    if c.holder == Holder::Human && mutating {
+        return Verdict::HeldByHuman;
+    }
+    if c.needs_resnapshot && mutating {
+        return Verdict::NeedsResnapshot;
+    }
+    Verdict::Allowed
+}

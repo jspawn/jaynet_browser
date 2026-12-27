@@ -1,10 +1,13 @@
 //! A small Chromium CLI for JayNet. Only the listed browser operations are public.
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use h5i::cli::{
-    browser::{self, BrowserCommands as Action, ProxyGrants},
-    capture_proxy,
-};
+mod browser;
+mod capture_proxy;
+mod control;
+mod output;
+mod policy;
+mod receipts;
+mod session;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -23,14 +26,14 @@ enum Command {
         #[command(subcommand)]
         action: Verb,
     },
-    // The upstream session manager re-executes the current binary for its worker.
+    // The session manager re-executes the current binary for its worker.
     #[command(name = "__capture-proxy", hide = true)]
     Worker(Box<capture_proxy::Args>),
 }
 
 #[derive(Args)]
 struct Session {
-    #[arg(long, short)]
+    #[arg(long, short, value_parser=session_name)]
     session: String,
 }
 
@@ -44,6 +47,7 @@ enum Verb {
         allow: Vec<String>,
         #[arg(long,default_value_t=300,value_parser=clap::value_parser!(u64).range(1..=3600))]
         expires_in: u64,
+        /// Compatibility with JayNet callers. Open always requires an unused name.
         #[arg(long)]
         new: bool,
         #[arg(long)]
@@ -107,6 +111,19 @@ enum Verb {
     Close(Session),
 }
 
+fn session_name(name: &str) -> Result<String, String> {
+    if name.len() <= 128
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    {
+        Ok(name.into())
+    } else {
+        Err("expected 1–128 ASCII letters, digits, underscores, dots or hyphens, starting with a letter, digit or underscore".into())
+    }
+}
+
 fn web_url(raw: &str) -> Result<String> {
     let url = url::Url::parse(raw)?;
     ensure!(
@@ -119,101 +136,10 @@ fn web_url(raw: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-impl Verb {
-    fn action(self, json: bool) -> Result<Action> {
-        Ok(match self {
-            Self::Open {
-                id,
-                allow,
-                expires_in,
-                new,
-                no_loopback,
-                url,
-            } => {
-                let grants = ProxyGrants {
-                    allow,
-                    expires_in: Some(expires_in),
-                    no_loopback: no_loopback
-                        || std::env::var("JAYNET_BROWSER_ALLOW_LOOPBACK").as_deref() != Ok("1"),
-                    ..Default::default()
-                };
-                Action::Open {
-                    session: Some(id.session),
-                    url: web_url(&url)?,
-                    new,
-                    grants,
-                    json,
-                }
-            }
-            Self::List => Action::List { all: false, json },
-            Self::Status(id) => Action::Status {
-                session: Some(id.session),
-                json,
-            },
-            Self::Snapshot {
-                id,
-                interactive,
-                delta,
-            } => Action::Snapshot {
-                session: Some(id.session),
-                interactive,
-                delta,
-                url: None,
-                json,
-            },
-            Self::Navigate { id, url } => Action::Navigate {
-                session: Some(id.session),
-                url: web_url(&url)?,
-                json,
-            },
-            Self::Click { id, target } => Action::Click {
-                session: Some(id.session),
-                target,
-                json,
-            },
-            Self::Type { id, target, text } => Action::Type {
-                session: Some(id.session),
-                target,
-                text,
-                json,
-            },
-            Self::Press { id, key } => Action::Press {
-                session: Some(id.session),
-                key,
-                json,
-            },
-            Self::Scroll { id, by } => Action::Scroll {
-                session: Some(id.session),
-                by,
-                json,
-            },
-            Self::WaitFor { id, selector, text } => Action::WaitFor {
-                session: Some(id.session),
-                selector,
-                text,
-                json,
-            },
-            Self::Screenshot { id, out, full } => Action::Screenshot {
-                session: Some(id.session),
-                out: Some(out),
-                full,
-                url: None,
-                json,
-            },
-            Self::Close(id) => Action::Close {
-                session: Some(id.session),
-                all: false,
-                capture_drop: true,
-                json,
-            },
-        })
-    }
-}
-
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Worker(args) => capture_proxy::run(*args),
-        Command::Browser { action, json } => browser::run(action.action(json)?),
+        Command::Browser { action, json } => browser::run(action, json),
     }
 }
 
@@ -245,6 +171,7 @@ mod tests {
     fn commands_are_scoped() {
         for argv in [
             "browser close",
+            "browser status -s ../other",
             "browser open --session s --expires-in 0 https://example.org",
             "browser wait-for -s s",
             "browser eval",
@@ -276,10 +203,14 @@ mod tests {
         else {
             panic!()
         };
-        let Action::Open { grants, .. } = action.action(json).unwrap() else {
-            panic!()
-        };
-        assert!(grants.no_loopback);
-        assert_eq!(grants.expires_in, Some(300));
+        assert!(!json);
+        assert!(matches!(
+            action,
+            Verb::Open {
+                no_loopback: true,
+                expires_in: 300,
+                ..
+            }
+        ));
     }
 }
