@@ -2,13 +2,26 @@
 use crate::{policy::Policy, receipts};
 use clap::Parser;
 use http_body_util::{BodyExt as _, Limited};
+use hudsucker::certificate_authority::CertificateAuthority;
 use hudsucker::certificate_authority::RcgenAuthority;
+use hudsucker::hyper::{self, Method, Uri, body::Incoming, header, service::service_fn};
 use hudsucker::hyper::{Request, Response, StatusCode};
 use hudsucker::rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
 };
 use hudsucker::rustls::crypto::aws_lc_rs;
-use hudsucker::{Body, HttpContext, HttpHandler, Proxy, RequestOrResponse};
+use hyper_util::{
+    client::legacy::Client,
+    rt::{TokioExecutor, TokioIo},
+};
+use std::{convert::Infallible, time::Duration};
+use tokio::time::timeout;
+type Body = http_body_util::Full<hyper::body::Bytes>;
+type Connector = hyper_rustls::HttpsConnector<
+    hyper_util::client::legacy::connect::HttpConnector<crate::policy::Resolver>,
+>;
+const LIMIT: usize = 8 * 1024 * 1024;
+const WAIT: Duration = Duration::from_secs(30);
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,118 +53,157 @@ pub struct Args {
 struct Handler {
     policy: Arc<Policy>,
     log: Arc<receipts::Log>,
-    request: Option<receipts::Request>,
+    client: Client<Connector, Body>,
+    ca: Arc<RcgenAuthority>,
+    requests: Arc<tokio::sync::Semaphore>,
+}
+
+fn error(status: StatusCode) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .body(Body::from(status.as_str().to_owned()))
+        .unwrap()
 }
 
 impl Handler {
-    fn finish(&mut self, status: Option<u16>, bytes: u64, error: Option<String>) {
-        if let Some(request) = self.request.take()
-            && let Err(err) = self.log.finish(&request, status, bytes, error)
-        {
-            eprintln!("could not log proxy response: {err}");
-        }
-    }
-}
-
-impl HttpHandler for Handler {
-    async fn handle_request(
-        &mut self,
-        _ctx: &HttpContext,
-        req: Request<Body>,
-    ) -> RequestOrResponse {
-        // The WebSocket connector has its own DNS path. Limit this client to HTTP(S).
-        let connect = req.method() == hudsucker::hyper::Method::CONNECT;
-        let denied = connect
-            && !req
-                .uri()
-                .authority()
-                .and_then(|a| url::Url::parse(&format!("https://{a}/")).ok())
-                .is_some_and(|url| self.policy.check(&url).is_allowed());
-        if denied || req.headers().contains_key("upgrade") {
-            return Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body(Body::from("Blocked by browser policy"))
-                .unwrap()
-                .into();
-        }
-        if connect {
-            return req.into();
-        }
-        let (parts, body) = req.into_parts();
-        let method = parts.method.as_str().to_string();
-        let url = parts.uri.to_string();
-
-        let body = match Limited::new(body, 8 * 1024 * 1024).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(error) => {
-                return Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(Body::from(format!(
-                        "jaynet-browser could not read the request body: {error}"
-                    )))
-                    .expect("static proxy response")
-                    .into();
-            }
-        };
-        let reason = match url::Url::parse(&url) {
-            Ok(parsed) => self.policy.check(&parsed).reason().map(str::to_owned),
-            Err(_) => Some("invalid HTTP URL".to_owned()),
-        };
-        let record = match self.log.begin(method, url, reason) {
-            Ok(record) => record,
-            Err(error) => {
-                return Response::builder()
-                    .status(StatusCode::INSUFFICIENT_STORAGE)
-                    .body(Body::from(format!(
-                        "jaynet-browser refused an unrecorded request: {error}"
-                    )))
-                    .expect("static proxy response")
-                    .into();
-            }
-        };
-        if let Some(reason) = record.denied_reason {
-            return Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body(Body::from(reason))
-                .expect("static response")
-                .into();
-        }
-        self.request = Some(record);
-        Request::from_parts(parts, Body::from(body)).into()
-    }
-
-    async fn handle_response(&mut self, _ctx: &HttpContext, res: Response<Body>) -> Response<Body> {
-        let (parts, body) = res.into_parts();
-        let status = parts.status.as_u16();
-
-        let body = match Limited::new(body, 8 * 1024 * 1024).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(error) => {
-                self.finish(None, 0, Some(error.to_string()));
-                return Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .body(Body::from(format!(
-                        "jaynet-browser could not read the response body: {error}"
-                    )))
-                    .expect("static proxy response");
-            }
-        };
-        self.finish(Some(status), body.len() as u64, None);
-        Response::from_parts(parts, Body::from(body))
-    }
-
-    async fn handle_error(
-        &mut self,
-        _ctx: &HttpContext,
-        error: hudsucker::hyper_util::client::legacy::Error,
+    async fn forward(
+        &self,
+        req: Request<Incoming>,
+        authority: Option<hyper::http::uri::Authority>,
     ) -> Response<Body> {
-        self.finish(None, 0, Some(error.to_string()));
-        Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .body(Body::from(
-                "jaynet-browser could not reach the upstream server",
-            ))
-            .expect("static proxy response")
+        let (mut parts, body) = req.into_parts();
+        let url = if let Some(authority) = authority {
+            let path = parts.uri.path_and_query().map_or("/", |v| v.as_str());
+            format!("https://{authority}{path}")
+        } else {
+            parts.uri.to_string()
+        };
+        let parsed = url::Url::parse(&url).ok();
+        let reason =
+            if parts.method == Method::CONNECT || parts.headers.contains_key(header::UPGRADE) {
+                Some("Unsupported upgrade".into())
+            } else if let Some(u) = &parsed {
+                self.policy.check(u).reason().map(str::to_owned)
+            } else {
+                Some("Invalid URL".into())
+            };
+        let Ok(record) = self.log.begin(parts.method.to_string(), url, reason) else {
+            return error(StatusCode::INSUFFICIENT_STORAGE);
+        };
+        if record.denied_reason.is_some() {
+            return error(StatusCode::FORBIDDEN);
+        }
+        let result = timeout(WAIT, async {
+            let _permit = self
+                .requests
+                .try_acquire()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let body = Limited::new(body, LIMIT)
+                .collect()
+                .await
+                .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+            // Send the canonical address that passed policy. Never trust an inner Host.
+            parts.uri = parsed
+                .unwrap()
+                .as_str()
+                .parse::<Uri>()
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            for h in [
+                "host",
+                "proxy-authorization",
+                "proxy-connection",
+                "connection",
+                "transfer-encoding",
+            ] {
+                parts.headers.remove(h);
+            }
+            parts.version = hyper::Version::HTTP_11;
+            let res = self
+                .client
+                .request(Request::from_parts(parts, Body::from(body.to_bytes())))
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let (mut parts, body) = res.into_parts();
+            parts.headers.remove(header::TRANSFER_ENCODING);
+            let data = Limited::new(body, LIMIT)
+                .collect()
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?
+                .to_bytes();
+            Ok((data.len(), Response::from_parts(parts, Body::from(data))))
+        })
+        .await
+        .unwrap_or(Err(StatusCode::GATEWAY_TIMEOUT));
+        let (bytes, response, failure) = match result {
+            Ok((n, r)) => (n, r, None),
+            Err(status) => (0, error(status), Some(status.to_string())),
+        };
+        let _ = self.log.finish(
+            &record,
+            Some(response.status().as_u16()),
+            bytes as u64,
+            failure,
+        );
+        response
+    }
+
+    // Terminate CONNECT locally. Only parsed HTTP requests may use the checked
+    // connector. There is no raw TCP forwarding path, even for malformed TLS.
+    async fn outer(
+        self,
+        mut req: Request<Incoming>,
+        slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<Response<Body>, Infallible> {
+        if req.method() != Method::CONNECT {
+            return Ok(self.forward(req, None).await);
+        }
+        let authority = req.uri().authority().cloned();
+        let target = format!("https://{}/", req.uri());
+        let allowed = authority.is_some()
+            && !req.headers().contains_key(header::UPGRADE)
+            && url::Url::parse(&target).is_ok_and(|u| self.policy.check(&u).is_allowed());
+        let Ok(record) = self.log.begin(
+            "CONNECT".into(),
+            target,
+            (!allowed).then(|| "CONNECT refused".into()),
+        ) else {
+            return Ok(error(StatusCode::INSUFFICIENT_STORAGE));
+        };
+        if !allowed {
+            return Ok(error(StatusCode::FORBIDDEN));
+        }
+        let authority = authority.unwrap();
+        let upgrade = hyper::upgrade::on(&mut req);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let handshake = timeout(Duration::from_secs(10), async {
+                let io = TokioIo::new(upgrade.await.ok()?);
+                tokio_rustls::TlsAcceptor::from(self.ca.gen_server_config(&authority).await)
+                    .accept(io)
+                    .await
+                    .ok()
+            })
+            .await;
+            let Ok(Some(tls)) = handshake else {
+                let _ = self
+                    .log
+                    .finish(&record, None, 0, Some("TLS handshake failed".into()));
+                return;
+            };
+            let _ = self.log.finish(&record, Some(200), 0, None);
+            let service = service_fn(move |req| {
+                let h = self.clone();
+                let a = authority.clone();
+                async move { Ok::<_, Infallible>(h.forward(req, Some(a)).await) }
+            });
+            let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+            let _ = timeout(
+                Duration::from_secs(120),
+                builder.serve_connection(TokioIo::new(tls), service),
+            )
+            .await;
+        });
+        Ok(Response::new(Body::default()))
     }
 }
 
@@ -182,8 +234,30 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         let left = (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
             .to_std()
             .unwrap_or_default();
+        let proxy_path = args.proxy_file.clone();
+        let parent = std::env::var("JAYNET_ONESHOT_PARENT")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok());
         std::thread::spawn(move || {
-            std::thread::sleep(left);
+            let start = std::time::Instant::now();
+            while start.elapsed() < left {
+                #[cfg(unix)]
+                if parent.is_some_and(|pid| unsafe { libc::getppid() != pid }) {
+                    break;
+                }
+                std::thread::sleep(
+                    left.saturating_sub(start.elapsed())
+                        .min(Duration::from_millis(500)),
+                );
+            }
+            if let Some(dir) = proxy_path.parent()
+                && let Some(root) = dir.parent().and_then(|p| p.parent())
+                && let Some(id) = dir.file_name().and_then(|i| i.to_str())
+                && let Ok(session) = crate::session::read(root, id)
+                && session.control.pid == Some(std::process::id())
+            {
+                crate::browser::close_proxy_browser(&session);
+            }
             std::process::exit(0);
         });
     }
@@ -212,24 +286,37 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             crate::policy::Resolver(public_only),
         );
         http.enforce_http(false);
+        http.set_connect_timeout(Some(Duration::from_secs(10)));
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_or_http()
             .enable_http1()
             .enable_http2()
             .wrap_connector(http);
-        let proxy = Proxy::builder()
-            .with_listener(listener)
-            .with_ca(ca)
-            .with_http_connector(connector)
-            .with_http_handler(Handler {
-                policy: Arc::new(policy),
-                log,
-                request: None,
-            })
-            .build()?;
+        let handler = Handler {
+            policy: Arc::new(policy),
+            log,
+            client: Client::builder(TokioExecutor::new()).build(connector),
+            ca: Arc::new(ca),
+            requests: Arc::new(tokio::sync::Semaphore::new(16)),
+        };
+        let slots = Arc::new(tokio::sync::Semaphore::new(64));
         std::fs::write(&proxy_file, format!("http://{address}\n"))?;
         std::fs::write(&args.ready_file, "ready")?;
-        proxy.start().await.map_err(anyhow::Error::from)
+        loop {
+            let slot = Arc::new(slots.clone().acquire_owned().await?);
+            let (stream, _) = listener.accept().await?;
+            let h = handler.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req| h.clone().outer(req, slot.clone()));
+                let _ = timeout(
+                    Duration::from_secs(120),
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .with_upgrades(),
+                )
+                .await;
+            });
+        }
     })
 }

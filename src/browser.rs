@@ -174,11 +174,12 @@ fn screenshot(
     json: bool,
 ) -> anyhow::Result<()> {
     let session = live_session(root, selector);
-    let mut argv = vec!["screenshot".to_string(), path.display().to_string()];
+    let absolute = std::path::absolute(&path)?;
+    let mut argv = vec!["screenshot".to_string(), absolute.display().to_string()];
     if full {
         argv.push("--full".into());
     }
-    let target = path.display().to_string();
+    let target = crate::output::scrub_text(&path.display().to_string());
     begin_page_action(&session, "screenshot", Some(&target))?;
     let outcome = run_agent_browser(&session, &argv);
     record_page_action(
@@ -187,19 +188,19 @@ fn screenshot(
         Some(&target),
         outcome.as_ref().err(),
     );
-    let output = outcome?;
+    let (output, _) = outcome?;
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
                 "session": session.id,
-                "path": path.display().to_string(),
+                "path": target,
                 "output": output,
             }))?
         );
     } else {
-        println!("{} {}", SUCCESS, path.display());
+        println!("{} {}", SUCCESS, target);
     }
     Ok(())
 }
@@ -253,16 +254,13 @@ fn find_agent_browser() -> Option<PathBuf> {
 fn proxy_agent_browser() -> anyhow::Result<PathBuf> {
     let path =
         find_agent_browser().ok_or_else(|| anyhow::anyhow!("agent-browser is required on PATH"))?;
-    let version = browser_command(&path)
-        .arg("--version")
-        .output()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "found agent-browser at {}, but it could not be executed ({e}).\n\n  \
+    let version = bounded(browser_command(&path).arg("--version"), None, 5).map_err(|e| {
+        anyhow::anyhow!(
+            "found agent-browser at {}, but it could not be executed ({e}).\n\n  \
              Repair or reinstall it, then retry. Nothing was started.",
-                path.display()
-            )
-        })?;
+            path.display()
+        )
+    })?;
     if !version.status.success() {
         let detail = String::from_utf8_lossy(&version.stderr);
         // agent-browser is a Node script; a missing `node` is the usual reason.
@@ -382,9 +380,11 @@ fn start_proxy(
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
     );
 
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = browser_command(std::env::current_exe()?);
+    if name.is_none() {
+        command.env("JAYNET_ONESHOT_PARENT", std::process::id().to_string());
+    }
     command
-        .env_clear()
         .env(
             "JAYNET_BROWSER_ALLOW_LOOPBACK",
             if grants.no_loopback { "0" } else { "1" },
@@ -510,7 +510,26 @@ fn proxy_browser_session(id: &str) -> String {
 /// flags anywhere in its argv, so a selector or a script that looks like
 /// `--proxy` would be taken as one, and a credential there is readable by any
 /// local process. In a batch every element is an argument.
-fn run_agent_browser(session: &bs::Session, command_argv: &[String]) -> anyhow::Result<String> {
+fn run_agent_browser(
+    session: &bs::Session,
+    command_argv: &[String],
+) -> anyhow::Result<(String, bool)> {
+    for (i, arg) in command_argv.iter().enumerate().skip(1) {
+        let fixed = matches!(
+            (command_argv[0].as_str(), arg.as_str()),
+            ("snapshot", "-i" | "--delta") | ("screenshot", "--full")
+        ) || (command_argv[0] == "wait" && command_argv.len() == 3 && i == 1);
+        anyhow::ensure!(
+            fixed || !arg.trim_start().starts_with('-'),
+            "Flag-like argument refused"
+        );
+    }
+    if command_argv.len() == 2 && command_argv[0] == "wait" {
+        anyhow::ensure!(
+            !command_argv[1].trim().bytes().all(|b| b.is_ascii_digit()),
+            "Expected a selector"
+        );
+    }
     if session.proxy.is_none() {
         anyhow::bail!("session {} has no Chromium proxy", session.id);
     }
@@ -526,24 +545,14 @@ fn run_agent_browser(session: &bs::Session, command_argv: &[String]) -> anyhow::
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("could not run agent-browser: {e}"))?;
-    if let Some(mut pipe) = child.stdin.take() {
-        use std::io::Write as _;
-        // Dropped at the end of this block, which is the end of the batch.
-        if let Err(e) = pipe.write_all(json!([command_argv]).to_string().as_bytes()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("could not hand agent-browser its command: {e}");
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| anyhow::anyhow!("could not run agent-browser: {e}"))?;
+    let output = bounded(
+        &mut command,
+        Some(json!([command_argv]).to_string().as_bytes()),
+        45,
+    )?;
     // What a page composed, on its way to a terminal and a model: escapes and
     // control characters go, the same as from every other reply.
-    let stdout = crate::output::scrub_text(&String::from_utf8_lossy(&output.stdout));
+    let (stdout, limited) = crate::output::clean(&String::from_utf8_lossy(&output.stdout));
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!(
@@ -559,7 +568,7 @@ fn run_agent_browser(session: &bs::Session, command_argv: &[String]) -> anyhow::
             sandbox_hint(&stderr),
         );
     }
-    Ok(stdout)
+    Ok((stdout, limited))
 }
 
 /// A page verb: one agent-browser call on the session's Chromium, recorded.
@@ -597,10 +606,7 @@ fn page_with(
     // than `scroll down`.
     let target = (shown.len() > 1).then(|| shown[1..].join(" "));
     begin_page_action(&session, label, target.as_deref())?;
-    let secrets = crate::output::Secrets::from_env();
-    let outcome = run_agent_browser(&session, &run)
-        .map(|stdout| secrets.redact(&stdout))
-        .map_err(|e| anyhow::anyhow!("{}", secrets.redact(&e.to_string())));
+    let outcome = run_agent_browser(&session, &run).map(|(out, _)| out);
     record_page_action(&session, label, target.as_deref(), outcome.as_ref().err());
     let stdout = outcome?;
     let recorded = record_browser_observation(root, &session, label, &shown, &stdout);
@@ -680,11 +686,15 @@ fn record_browser_observation(
 ) -> Option<PathBuf> {
     let dir = bs::dir(root, &session.id).join("artifacts");
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{label}-{}.txt", stamp_millis()));
+    let path = dir.join(format!(
+        "{label}-{}-{:016x}.txt",
+        stamp_millis(),
+        fastrand::u64(..)
+    ));
     let header = format!(
         "# jaynet-browser browser {} ({})\n\n",
         label,
-        ab_argv.join(" ")
+        crate::output::scrub_text(&ab_argv.join(" "))
     );
     std::fs::write(&path, format!("{header}{output}")).ok()?;
     Some(path)
@@ -693,7 +703,7 @@ fn record_browser_observation(
 /// Best-effort shutdown of the agent-browser daemon a session started. Nothing
 /// else reaps it, so closing the session must, or a scan leaves a headless
 /// Chromium resident.
-fn close_proxy_browser(session: &bs::Session) {
+pub(crate) fn close_proxy_browser(session: &bs::Session) {
     if session.proxy.is_none() {
         return;
     }
@@ -706,16 +716,19 @@ fn close_proxy_browser(session: &bs::Session) {
     if !agent_browser_sessions(&agent_browser).contains(&name) {
         return;
     }
-    let _ = browser_command(agent_browser)
-        .arg("--session")
-        .arg(name)
-        .args(session_browser_args(session))
-        .arg("close")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = bounded(
+        browser_command(agent_browser)
+            .arg("--session")
+            .arg(name)
+            .args(session_browser_args(session))
+            .arg("close")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        None,
+        10,
+    );
 }
 
 /// Where a session keeps the agent-browser launch flags it started with.
@@ -784,6 +797,9 @@ fn proxy_open(
 ) -> anyhow::Result<()> {
     let session = live_session(root, selector);
     drive_to(root, &session, url)?;
+    let mut session = session;
+    session.url = url.to_string();
+    bs::write(root, &session)?;
     if json_out {
         println!(
             "{}",
@@ -805,7 +821,10 @@ fn proxy_open(
 fn is_web_url(target: &str) -> bool {
     let target = target.trim_start();
     ["http://", "https://"].iter().any(|scheme| {
-        target.len() > scheme.len() && target[..scheme.len()].eq_ignore_ascii_case(scheme)
+        target.len() > scheme.len()
+            && target
+                .get(..scheme.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
     })
 }
 
@@ -868,6 +887,7 @@ fn status(root: &Path, selector: Option<&str>, json: bool) -> anyhow::Result<()>
     let id = &session.id.clone();
     // Reading status is the moment to notice a death and write it down.
     if session.state.is_live() && !session.probe() {
+        close_proxy_browser(&session);
         bs::end(
             root,
             &mut session,
@@ -1035,7 +1055,7 @@ fn close(root: &Path, name: &str, json: bool) -> anyhow::Result<()> {
         return Err(e.into());
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&[session])?);
+        println!("{}", serde_json::to_string_pretty(&session)?);
     } else {
         println!("Closed {}", label(&session));
     }
@@ -1067,7 +1087,10 @@ fn detach(_command: &mut Command) {}
 /// Whether a recorded pid is still a JayNet session process, not one the system
 /// reused the number for after it ended. Linux can say; elsewhere it is
 /// assumed, as before.
-fn process_is_ours(pid: u32, session: &bs::Session) -> bool {
+pub(crate) fn process_is_ours(pid: u32, session: &bs::Session) -> bool {
+    if !(2..=i32::MAX as u32).contains(&pid) {
+        return false;
+    }
     match std::fs::read(format!("/proc/{pid}/cmdline")) {
         Ok(cmdline) => {
             let args: Vec<_> = cmdline.split(|b| *b == 0).collect();
@@ -1084,6 +1107,9 @@ fn process_is_ours(pid: u32, session: &bs::Session) -> bool {
 
 #[cfg(unix)]
 fn kill(pid: u32) {
+    if !(2..=i32::MAX as u32).contains(&pid) {
+        return;
+    }
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGTERM);
     }
@@ -1092,12 +1118,14 @@ fn kill(pid: u32) {
 #[cfg(not(unix))]
 fn kill(_pid: u32) {}
 fn agent_browser_sessions(agent_browser: &Path) -> Vec<String> {
-    let Ok(output) = browser_command(agent_browser)
-        .args(["session", "list", "--json"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let Ok(output) = bounded(
+        browser_command(agent_browser)
+            .args(["session", "list", "--json"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null()),
+        None,
+        5,
+    ) else {
         return Vec::new();
     };
     let listed: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
@@ -1133,7 +1161,7 @@ fn browser_command(path: impl AsRef<std::ffi::OsStr>) -> Command {
 
 /// Keep one-shot reads out of the caller's interactive registry. Avoid
 /// live_session here because it exits the process on an expired session.
-pub(crate) fn read_once(url: &str, public_only: bool) -> anyhow::Result<String> {
+pub(crate) fn read_once(url: &str, public_only: bool) -> anyhow::Result<(String, bool)> {
     let home = tempfile::Builder::new().prefix("jaynet-read-").tempdir()?;
     let session = start_proxy(
         home.path(),
@@ -1149,4 +1177,68 @@ pub(crate) fn read_once(url: &str, public_only: bool) -> anyhow::Result<String> 
         .and_then(|()| run_agent_browser(&session, &["snapshot".to_string()]));
     stop_engine(&session)?;
     result
+}
+
+// File-backed I/O keeps inherited pipes from blocking wait after a daemon forks.
+pub(crate) fn bounded(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    seconds: u64,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{Read, Seek, Write};
+    let mut stdin = tempfile::tempfile()?;
+    stdin.write_all(input.unwrap_or_default())?;
+    stdin.rewind()?;
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    cmd.stdin(stdin)
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let start = std::time::Instant::now();
+    const MAX: u64 = 8 * 1024 * 1024;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed().as_secs() >= seconds
+            || stdout.metadata()?.len() > MAX
+            || stderr.metadata()?.len() > MAX
+        {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other(
+                "browser time or output limit exceeded",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let read = |file: &mut std::fs::File| -> std::io::Result<Vec<u8>> {
+        file.rewind()?;
+        let mut buf = Vec::new();
+        file.take(MAX + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX {
+            return Err(std::io::Error::other("browser output limit exceeded"));
+        }
+        Ok(buf)
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: read(&mut stdout)?,
+        stderr: read(&mut stderr)?,
+    })
+}
+
+#[test]
+fn url_prefix_is_unicode_safe() {
+    assert!(!is_web_url("ééééé"));
 }

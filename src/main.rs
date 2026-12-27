@@ -110,7 +110,7 @@ enum Verb {
         #[arg(long)]
         full: bool,
     },
-    /// Stop Chromium and discard captured message bodies.
+    /// Stop Chromium and close the session. Request receipts are retained.
     Close(Session),
 }
 
@@ -142,7 +142,8 @@ fn web_url(raw: &str) -> Result<String> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Worker(args) => capture_proxy::run(*args),
-        Command::Browser { action, json } => browser::run(action, json),
+        Command::Browser { action, json } => browser::run(action, json)
+            .map_err(|e| anyhow::anyhow!("{}", output::scrub_text(&format!("{e:#}")))),
     }
 }
 

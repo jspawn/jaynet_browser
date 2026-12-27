@@ -2,6 +2,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import http.client
+import ssl
 import json
 import time
 from urllib.parse import urlsplit
@@ -69,7 +70,7 @@ class BrowserTest(unittest.TestCase):
                 self.assertNotEqual(call("open", "--no-loopback", url, check=False).returncode, 0)
                 self.assertFalse(server.seen)
                 # Optionally verify a live session across a binary upgrade.
-                call("open", "--expires-in", "90", "--", url,
+                call("open", "--expires-in", "90", "--allow", "https://localhost:4443", "--", url,
                      binary=os.environ.get("PREVIOUS_BROWSER_BIN", BIN))
                 self.assertNotEqual(call("open", "--new", url, check=False).returncode, 0)
                 self.assertIn("Rendered", call("snapshot"))
@@ -82,6 +83,21 @@ class BrowserTest(unittest.TestCase):
                 conn = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=3)
                 try:
                     conn.request("GET", "http://ungranted.invalid/example")
+                    self.assertEqual(conn.getresponse().status, 403)
+                finally:
+                    conn.close()
+                # Only exercise the local proxy handshake, no upstream connection.
+                conn = http.client.HTTPSConnection(proxy.hostname, proxy.port, timeout=3,
+                                                    context=ssl._create_unverified_context())
+                try:
+                    conn.set_tunnel("localhost", 4443)
+                    conn.connect()
+                    self.assertIsNotNone(conn.sock.version())
+                finally:
+                    conn.close()
+                conn = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=3)
+                try:
+                    conn.request("CONNECT", "localhost:4444")
                     self.assertEqual(conn.getresponse().status, 403)
                 finally:
                     conn.close()

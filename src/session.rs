@@ -202,7 +202,7 @@ impl Session {
             return false;
         }
         if let Some(pid) = self.control.pid {
-            return process_alive(pid);
+            return process_alive(pid) && crate::browser::process_is_ours(pid, self);
         }
         match &self.control.witness {
             Some(path) => path.exists(),
@@ -216,16 +216,6 @@ pub fn root() -> Result<PathBuf, anyhow::Error> {
         return Ok(PathBuf::from(explicit));
     }
 
-    if [
-        "H5I_ENV_ID",
-        "H5I_ENV_POLICY_DIGEST",
-        "H5I_ENV_CAPTURE_SPOOL",
-    ]
-    .iter()
-    .all(|key| std::env::var_os(key).is_some())
-    {
-        return Ok(std::env::temp_dir().join("jaynet").join("browser"));
-    }
     if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
         let state = PathBuf::from(state);
         if state.is_absolute() {
@@ -382,7 +372,8 @@ pub fn find_by_name(root: &Path, name: &str) -> Option<Session> {
     list(root)
         .unwrap_or_default()
         .into_iter()
-        .find(|s| s.state.is_live() && s.name.as_deref() == Some(name))
+        .filter(|s| s.state.is_live() && s.name.as_deref() == Some(name))
+        .find_map(|s| open_it(root, s).ok())
 }
 
 pub fn find_ended_by_name(root: &Path, name: &str) -> Option<Session> {
@@ -409,6 +400,7 @@ fn open_it(root: &Path, session: Session) -> Result<Session, SessionGone> {
         });
     }
     if !session.probe() {
+        crate::browser::close_proxy_browser(&session);
         let mut dead = session.clone();
         end(
             root,
@@ -469,14 +461,14 @@ pub fn end(root: &Path, session: &mut Session, state: State, reason: &str) {
 }
 
 pub fn expire_due(root: &Path) -> Result<Vec<Session>, anyhow::Error> {
-    let now_ts = now();
+    let now_ts = chrono::Utc::now();
     let mut ended = Vec::new();
     for mut session in list(root)? {
         if !session.state.is_live() {
             continue;
         }
         if let Some(expires) = session.expires_at.clone()
-            && expires <= now_ts
+            && chrono::DateTime::parse_from_rfc3339(&expires)? <= now_ts
         {
             // Keep the live PID and launch arguments for shutdown before end clears them.
             ended.push(session.clone());
@@ -497,7 +489,7 @@ fn now() -> String {
 
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    (2..=i32::MAX as u32).contains(&pid) && unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
 #[cfg(not(unix))]

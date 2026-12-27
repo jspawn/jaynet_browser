@@ -47,17 +47,28 @@ fn path(env_dir: &Path) -> PathBuf {
 }
 
 pub fn read(env_dir: &Path) -> Control {
-    std::fs::read(path(env_dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    match std::fs::read(path(env_dir)) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Control::default(),
+        Ok(bytes) => {
+            if let Ok(control) = serde_json::from_slice(&bytes) {
+                return control;
+            }
+        }
+        Err(_) => {}
+    }
+    // A damaged or partially written handoff never grants permission to act.
+    Control {
+        holder: Holder::Human,
+        ..Control::default()
+    }
 }
 
 pub fn snapshotted(env_dir: &Path) -> Result<Control, anyhow::Error> {
+    let lock = std::fs::File::open(env_dir)?;
+    lock.lock()?;
     let mut c = read(env_dir);
-
-    if read(env_dir).holder == Holder::Human {
-        return Ok(read(env_dir));
+    if c.holder == Holder::Human || !c.needs_resnapshot {
+        return Ok(c);
     }
     c.needs_resnapshot = false;
     let tmp = env_dir.join(format!(".control-{}.tmp", std::process::id()));

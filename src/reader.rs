@@ -54,7 +54,7 @@ struct Page {
 }
 
 fn renderer() -> Result<Option<PathBuf>> {
-    let path = match env::var_os("JAYNET_RENDERER_BIN") {
+    let path = match env::var_os("JAYNET_RENDERER_BIN").filter(|p| !p.is_empty()) {
         Some(p) => PathBuf::from(p),
         None => {
             let sibling = env::current_exe()?.with_file_name("jaynet-renderer");
@@ -140,17 +140,17 @@ fn static_page(binary: PathBuf, options: &Options, url: &url::Url, public: bool)
     if public {
         cmd.arg("--no-loopback");
     }
-    let output = cmd
-        .arg("--")
-        .arg(url.as_str())
-        .output()
+    let output = crate::browser::bounded(cmd.arg("--").arg(url.as_str()), None, 45)
         .context("could not start Rust renderer")?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         let msg = error.lines().last().unwrap_or("renderer failed");
         anyhow::bail!(
             "Rust read failed: {}",
-            crate::output::scrub_text(&msg.chars().take(400).collect::<String>())
+            crate::output::scrub_text(msg)
+                .chars()
+                .take(400)
+                .collect::<String>()
         );
     }
     let page: Page = serde_json::from_slice(&output.stdout)
@@ -221,8 +221,7 @@ pub fn run(options: Options, as_json: bool) -> Result<()> {
             );
             return Ok(());
         }
-        let snapshot = crate::browser::read_once(&target, public)?;
-        let limited = snapshot.ends_with("more bytes not relayed]");
+        let (snapshot, limited) = crate::browser::read_once(&target, public)?;
         (
             "chromium",
             "snapshot",
@@ -234,9 +233,13 @@ pub fn run(options: Options, as_json: bool) -> Result<()> {
             limited,
         )
     };
-    let secrets = crate::output::Secrets::from_env();
-    let clean = |s: &str| secrets.redact(&crate::output::scrub_text(s));
-    let text = clean(&raw);
+    let clean = crate::output::scrub_text;
+    let (text, clipped) = if engine == "chromium" {
+        (raw, false)
+    } else {
+        crate::output::clean(&raw)
+    };
+    let limited = limited || clipped;
     ensure!(
         !text.trim().is_empty(),
         "empty page, try a Chromium screenshot"

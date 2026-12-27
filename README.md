@@ -1,7 +1,7 @@
 # JayNet Browser
 
-A local Chromium command-line client for named research sessions. It runs on its own
-or as a subprocess of JayNet, independently of the installed H5i command. It does not
+A local Chromium and Rust Markdown command-line client for named research sessions. It runs on its own
+or as a subprocess of [JayNet Orchestrator](https://github.com/jspawn/jaynet_orchestrator), independently of the installed H5i command. It does not
 provide a search index, solve CAPTCHAs or spend Tavily credits.
 
 ## Build and test
@@ -62,8 +62,10 @@ The build script checks out a pinned standalone renderer and applies both
 research patches. It creates a sibling `jaynet-renderer` symlink for local
 builds. For a separate installation, copy the patched renderer next to
 `jaynet-browser` as `jaynet-renderer` or set `JAYNET_RENDERER_BIN` to its
-absolute path. To test locally, run `cargo build --locked`,
-`research/build_standalone.sh`, then `python3 research/test_reader.py`.
+absolute path (leave `JAYNET_RENDERER_BIN` unset rather than empty `""` to
+allow sibling discovery or Chromium fallback). To test locally, run
+`cargo build --locked`, `research/build_standalone.sh`, then
+`python3 research/test_reader.py`.
 
 The Rust reader selects one nonempty visible main landmark when available. If
 there are several or none, it reads the whole document. Use `--full` to
@@ -97,37 +99,46 @@ their existing behavior.
 
 ## Session boundaries
 
-- The registry defaults to $XDG_STATE_HOME/jaynet/browser or
-  ~/.local/state/jaynet/browser. JAYNET_BROWSER_HOME overrides it. Give separate
-  users separate private state directories.
-- Loopback and internal addresses are denied by default. For trusted local tests,
-  JAYNET_BROWSER_ALLOW_LOOPBACK=1 restores upstream development access, including
-  explicit grants to internal destinations. --no-loopback forces public-only mode.
-- Close explicitly in a finally block. Default expiry is 300 seconds, selectable
-  from 1 to 3600 seconds. Expiry is not a guarantee of immediate file cleanup.
-- The proxy keeps request receipts and holds its CA private key in memory. It
-  does not store HTTP bodies. The browser writes session records, URLs, action
-  logs and snapshots to disk. Typed input is masked in the action log but can
-  appear in snapshots, screenshots or URLs. Use public pages only.
-- The proxy checks HTTP(S) origins and checks DNS results at connection time.
-  A mixed public/internal answer fails in public mode. Bare domains grant HTTPS.
-  Explicit schemes, ports and subdomain wildcards such as `*.example.org` work.
-  Paths and credentials are invalid grants. Upgrades including WebSockets are
-  refused. Each buffered request or response body is limited to 8 MiB.
-- Chromium runs as a host process with certificate errors ignored for the
-  intercepting proxy. The proxy verifies upstream TLS with WebPKI roots.
-  A proxy is not an OS network sandbox. Use a trusted local account.
+- The registry defaults to `$XDG_STATE_HOME/jaynet/browser` or
+  `~/.local/state/jaynet/browser`. `JAYNET_BROWSER_HOME` overrides it. Give
+  separate users separate private state directories. Without a configured
+  state root or home directory the command fails.
+- For local tests, `JAYNET_BROWSER_ALLOW_LOOPBACK=1` permits loopback only
+  for the target origin and explicit grants. Scheme and port must match.
+  Other private addresses remain blocked. `--no-loopback` forces public-only mode.
+- Close explicitly in a `finally` block. Default expiry is 300 seconds,
+  selectable from 1 to 3600 seconds. The proxy attempts to close Chromium
+  on expiry. Cleanup after a crash can still require a later session check.
+- The proxy keeps request metadata receipts (`requests.jsonl`) and holds its CA
+  private key in memory. It does not store HTTP bodies. The browser writes
+  session records, URLs (updated on navigation), action logs and
+  snapshots to disk. Typed input is masked in the action log but can appear in
+  snapshots, screenshots or URLs. Use public pages only.
+- The proxy checks HTTP(S) origins and validates DNS results at connection time
+  for HTTP/HTTPS requests. A mixed public/internal answer fails in public mode.
+  Bare domains grant HTTPS. Explicit schemes, ports and subdomain wildcards
+  such as `*.example.org` work. Paths and credentials are invalid grants.
+  Upgrades including WebSockets are refused. Each buffered HTTP request or
+  response body is limited to 8 MiB.
+- The proxy listens on `127.0.0.1` without authentication, and Chromium runs as
+  a host process with certificate errors ignored for the intercepting proxy
+  while the proxy verifies upstream TLS with WebPKI roots. A proxy is not an OS
+  network sandbox. Use a trusted local account.
 
 ## JayNet integration
 
-The development orchestrator can select this binary through `JAYNET_BROWSER_BIN`.
-For interactive calls, keep HOME, XDG state and runtime directories stable and
+[JayNet Orchestrator](https://github.com/jspawn/jaynet_orchestrator) selects
+this binary through `JAYNET_BROWSER_BIN` (for both one-shot page reads and the
+`h5i` plugin's `browser.browse` tool).
+For interactive calls, keep `HOME`, XDG state and runtime directories stable and
 supply the owner-scoped session name on every call. Names are limited to 128
 ASCII letters, digits, dots, underscores and hyphens and must start with a
 letter, digit or underscore. Opening a live name fails even with `--new`.
-Use `navigate` to reuse an open page. The caller enforces owner access,
-operator grants, timeouts and screenshot destinations. Anyone with access
-to the same registry can list sessions.
+Use `navigate` to reuse an open page. `browser open --json`, `browser status --json`
+and `browser close --json` each emit a JSON object. Earlier versions wrapped
+the close result in a single-element array. The caller enforces owner access, operator grants,
+timeouts and screenshot destinations. Anyone with access to the same registry
+can list sessions.
 
 For one-page reads, use a temporary HOME and XDG_RUNTIME_DIR, clear inherited
 state overrides and run `open --no-loopback --expires-in 90`, optional

@@ -29,7 +29,7 @@ impl Policy {
             return Verdict(Some("expected HTTP(S) without credentials".into()));
         }
         let local = is_loopback(host.trim_end_matches('.'));
-        if self.public_only
+        if (self.public_only || !local)
             && (local
                 || host
                     .trim_matches(['[', ']'])
@@ -38,18 +38,16 @@ impl Policy {
         {
             return Verdict(Some("internal addresses are disabled".into()));
         }
-        if local
-            || self.origins.iter().any(|(grant, wildcard)| {
-                let base = grant.host_str().unwrap_or_default();
-                url.scheme() == grant.scheme()
-                    && url.port() == grant.port()
-                    && (host == base
-                        || (*wildcard
-                            && host
-                                .strip_suffix(base)
-                                .is_some_and(|prefix| prefix.ends_with('.'))))
-            })
-        {
+        if self.origins.iter().any(|(grant, wildcard)| {
+            let base = grant.host_str().unwrap_or_default();
+            url.scheme() == grant.scheme()
+                && url.port() == grant.port()
+                && (host == base
+                    || (*wildcard
+                        && host
+                            .strip_suffix(base)
+                            .is_some_and(|prefix| prefix.ends_with('.'))))
+        }) {
             return Verdict(None);
         }
         Verdict(Some(format!(
@@ -67,22 +65,18 @@ pub fn build(allow: &[String], target: &str, public_only: bool) -> Result<Policy
     };
     for grant in allow {
         let (scheme, authority) = grant.split_once("://").unwrap_or(("https", grant));
-        let host = authority
-            .strip_prefix("*.")
-            .or_else(|| authority.strip_prefix('.'))
-            .unwrap_or(authority)
-            .trim_end_matches('/');
+        let host = authority.strip_prefix("*.").unwrap_or(authority);
         ensure!(
             !host.is_empty()
+                && !host.starts_with('.')
                 && !host.contains(['/', '@', '?', '#', '*', '\\'])
                 && !host.contains(char::is_whitespace),
             "expected an origin or domain grant"
         );
         let origin = crate::web_url(&format!("{scheme}://{host}"))?;
-        policy.origins.push((
-            Url::parse(&origin)?,
-            authority.starts_with("*.") || authority.starts_with('.'),
-        ));
+        policy
+            .origins
+            .push((Url::parse(&origin)?, authority.starts_with("*.")));
     }
     Ok(policy)
 }
@@ -123,8 +117,23 @@ impl tower_service::Service<Name> for Resolver {
     fn call(&mut self, name: Name) -> Self::Future {
         let public_only = self.0;
         Box::pin(async move {
-            let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            checked(addresses, public_only)
+            let addresses = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::net::lookup_host((name.as_str(), 0)),
+            )
+            .await??
+            .collect();
+            if !public_only && is_loopback(name.as_str().trim_end_matches('.')) {
+                let addresses: Vec<std::net::SocketAddr> = addresses;
+                if addresses.iter().any(|a| !a.ip().is_loopback()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "non-loopback address",
+                    ));
+                }
+                return checked(addresses, false);
+            }
+            checked(addresses, true)
         })
     }
 }
@@ -133,6 +142,9 @@ pub fn is_internal_address(addr: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match addr {
         IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            a == 0 || a >= 224 || v4.is_documentation() ||
+            matches!((a,b,c),(192,0,0|2)|(192,88,99)|(198,18..=19,_)) ||
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -145,12 +157,12 @@ pub fn is_internal_address(addr: std::net::IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_internal_address(IpAddr::V4(mapped));
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                // fc00::/7 unique-local and fe80::/10 link-local, neither of
-                // which `std` exposes on stable.
-                || (v6.octets()[0] & 0xfe) == 0xfc
-                || (v6.octets()[0] == 0xfe && (v6.octets()[1] & 0xc0) == 0x80)
+            let [first, second, ..] = v6.segments();
+            // Only global unicast, excluding special use and transition networks.
+            !(0x2000..=0x3fff).contains(&first)
+                || (first == 0x2001 && (second <= 0x1ff || second == 0xdb8))
+                || first == 0x2002
+                || (0x3fff == first && second <= 0xfff)
         }
     }
 }
@@ -211,6 +223,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn explicitly_granted_loopback_only() {
+        let p = build(&[], "http://localhost:9001/", false).unwrap();
+        let private = "http://192.168.0.1/";
+        assert!(
+            !build(&[], private, false)
+                .unwrap()
+                .check(&private.parse().unwrap())
+                .is_allowed()
+        );
+        assert!(
+            !p.check(&"http://localhost:9002/".parse().unwrap())
+                .is_allowed()
+        );
+        for s in [
+            "0.1.2.3",
+            "192.0.2.3",
+            "198.18.0.1",
+            "224.0.0.2",
+            "64:ff9b::1",
+            "2001:db8::1",
+            "ff02::1",
+        ] {
+            assert!(is_internal_address(s.parse().unwrap()));
+        }
+    }
     #[test]
     fn reject_mixed_dns_answers() {
         let addresses = vec![

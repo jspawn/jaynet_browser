@@ -13,7 +13,13 @@ if [ "$(git rev-parse HEAD)" != "$rev" ]; then
     echo "Expected h5i-browser $rev in $src" >&2
     exit 1
 fi
-for patch in "$root/research/standalone.patch" "$root/research/reader.patch"; do
+# The hardening patch builds on the existing reader changes. Unstack it
+# before checking the base patches so rebuilds and existing trees both work.
+hardening="$root/research/table-budget.patch"
+if git apply --check --reverse "$hardening" 2>/dev/null; then
+    git apply --reverse "$hardening"
+fi
+for patch in "$root/research/standalone.patch" "$root/research/reader.patch" "$root/research/table-budget.patch"; do
     if git apply --check --reverse "$patch" 2>/dev/null; then
         echo "Already applied $patch"
     else

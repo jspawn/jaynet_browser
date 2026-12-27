@@ -1,0 +1,111 @@
+--- a/crates/h5i-browser/src/markdown.rs
++++ b/crates/h5i-browser/src/markdown.rs
+@@ -364,12 +364,18 @@
+
+     /// A GFM table, separator row and all.
+     fn table(&mut self, doc: &BaseDocument, node: &Node, depth: usize) {
+-        let rows = collect_rows(doc, node, depth);
++        let mut remaining = self.max_bytes.saturating_sub(self.out.len());
++        let mut rows = Vec::new();
++        walk_rows(doc, node, &mut rows, depth, &mut remaining, &mut self.truncated);
+         if rows.is_empty() {
+             return;
+         }
+         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+         for (index, row) in rows.iter().enumerate() {
++            if self.out.len() >= self.max_bytes {
++                self.truncated = true;
++                break;
++            }
+             let mut cells: Vec<String> = row.clone();
+             cells.resize(width, String::new());
+             self.newline();
+@@ -391,17 +397,13 @@
+ }
+
+ /// Rows of a table as flat cell text.
+-fn collect_rows(doc: &BaseDocument, node: &Node, depth: usize) -> Vec<Vec<String>> {
+-    let mut rows = Vec::new();
+-    walk_rows(doc, node, &mut rows, depth);
+-    rows
+-}
+-
+-fn walk_rows(doc: &BaseDocument, node: &Node, rows: &mut Vec<Vec<String>>, depth: usize) {
++fn walk_rows(doc: &BaseDocument, node: &Node, rows: &mut Vec<Vec<String>>, depth: usize,
++             remaining: &mut usize, truncated: &mut bool) {
+     if depth > MAX_DEPTH {
+         return;
+     }
+     for child_id in node.children.iter() {
++        if *remaining == 0 { break; }
+         let Some(child) = doc.get_node(*child_id) else {
+             continue;
+         };
+@@ -426,19 +428,25 @@
+                         // the row and silently reshape the table.
+                         let mut contents = Writer {
+                             out: String::new(),
+-                            max_bytes: 256 * 1024,
++                            max_bytes: *remaining,
+                             truncated: false,
+                             list: Vec::new(),
+                         };
+                         contents.inline_children(doc, cell, depth + 2);
++                        *remaining = remaining.saturating_sub(contents.out.len() + 3);
++                        *truncated |= contents.truncated;
+                         cells.push(crate::snapshot::collapse(&contents.out));
++                        if *remaining == 0 {
++                            *truncated = true;
++                            break;
++                        }
+                     }
+                 }
+                 if !cells.is_empty() {
+                     rows.push(cells);
+                 }
+             }
+-            _ => walk_rows(doc, child, rows, depth + 1),
++            _ => walk_rows(doc, child, rows, depth + 1, remaining, truncated),
+         }
+     }
+ }
+--- a/crates/h5i-browser/src/policy.rs
++++ b/crates/h5i-browser/src/policy.rs
+@@ -400,7 +400,7 @@
+         };
+
+         if self.allow_loopback && is_loopback(host) {
+-            return Verdict::Allow;
++            return self.listed(url);
+         }
+
+         // The instrument mode. Deliberately *after* the scheme check, so it
+@@ -504,6 +504,9 @@
+     use std::net::IpAddr;
+     match addr {
+         IpAddr::V4(v4) => {
++            let [a, b, c, _] = v4.octets();
++            a == 0 || a >= 224 || v4.is_documentation() ||
++            matches!((a,b,c),(192,0,0|2)|(192,88,99)|(198,18..=19,_)) ||
+             v4.is_loopback()
+                 || v4.is_private()
+                 || v4.is_link_local()
+@@ -516,12 +519,12 @@
+             if let Some(mapped) = v6.to_ipv4_mapped() {
+                 return is_internal_address(IpAddr::V4(mapped));
+             }
+-            v6.is_loopback()
+-                || v6.is_unspecified()
+-                // fc00::/7 unique-local and fe80::/10 link-local, neither of
+-                // which `std` exposes on stable.
+-                || (v6.octets()[0] & 0xfe) == 0xfc
+-                || (v6.octets()[0] == 0xfe && (v6.octets()[1] & 0xc0) == 0x80)
++            let [first, second, ..] = v6.segments();
++            // Only global unicast, excluding special use and transition networks.
++            !(0x2000..=0x3fff).contains(&first)
++                || (first == 0x2001 && (second <= 0x1ff || second == 0xdb8))
++                || first == 0x2002
++                || (0x3fff == first && second <= 0xfff)
+         }
+     }
+ }
