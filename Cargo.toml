@@ -1,6 +1,6 @@
 [package]
 name = "jaynet-browser"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -9,6 +9,7 @@ publish = false
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 fastrand = "2"
+tempfile = "3"
 clap = { version = "4.5", features = ["derive"] }
 chrono = "0.4"
 console = "0.16"

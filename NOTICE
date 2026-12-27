@@ -16,5 +16,5 @@ JayNet adaptations
   h5i-error and h5i-browser.
 - src/receipts.rs implements the request log format from h5i-wire.
 
-The separate research patch targets nocompiler-dev/h5i-browser revision
+The separate research patches target nocompiler-dev/h5i-browser revision
 8d783488da8a558f7e277bb3ec44d989e909c9a1, also licensed under Apache-2.0.

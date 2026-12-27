@@ -20,12 +20,16 @@ struct Grants {
 }
 
 pub fn run(action: Verb, json: bool) -> anyhow::Result<()> {
+    if let Verb::Read(options) = action {
+        return crate::reader::run(options, json);
+    }
     let root = bs::root()?;
     expire_and_stop(&root);
     let send = |id: crate::Session, args, verb, mutating| {
         page(&root, Some(&id.session), args, verb, mutating, json)
     };
     match action {
+        Verb::Read(_) => unreachable!("handled before registry access"),
         Verb::Open {
             id,
             allow,
@@ -1125,4 +1129,24 @@ fn browser_command(path: impl AsRef<std::ffi::OsStr>) -> Command {
         }
     }
     cmd
+}
+
+/// Keep one-shot reads out of the caller's interactive registry. Avoid
+/// live_session here because it exits the process on an expired session.
+pub(crate) fn read_once(url: &str, public_only: bool) -> anyhow::Result<String> {
+    let home = tempfile::Builder::new().prefix("jaynet-read-").tempdir()?;
+    let session = start_proxy(
+        home.path(),
+        url,
+        None,
+        &Grants {
+            allow: Vec::new(),
+            no_loopback: public_only,
+            expires_in: 90,
+        },
+    )?;
+    let result = drive_to(home.path(), &session, url)
+        .and_then(|()| run_agent_browser(&session, &["snapshot".to_string()]));
+    stop_engine(&session)?;
+    result
 }

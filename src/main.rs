@@ -6,6 +6,7 @@ mod capture_proxy;
 mod control;
 mod output;
 mod policy;
+mod reader;
 mod receipts;
 mod session;
 use std::path::PathBuf;
@@ -39,6 +40,8 @@ struct Session {
 
 #[derive(Subcommand)]
 enum Verb {
+    /// Read a page once, using Rust Markdown or a Chromium snapshot.
+    Read(reader::Options),
     /// Start a session restricted to the target origin and explicit grants.
     Open {
         #[command(flatten)]
