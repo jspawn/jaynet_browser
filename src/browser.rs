@@ -69,12 +69,15 @@ pub fn run(action: Verb, json: bool) -> anyhow::Result<()> {
             if delta {
                 argv.push("--delta".into());
             }
-            page(&root, session.as_deref(), argv, "snapshot", false, json)?;
-            // A delivered reading is what clears the stale-ref flag a human
-            // takeover set: the agent has now seen the page as it is.
-            if let Ok(s) = bs::resolve(&root, session.as_deref()) {
-                let _ = crate::control::snapshotted(&bs::dir(&root, &s.id));
-            }
+            let (session_id, observed_control) =
+                page_with(&root, session.as_deref(), argv.clone(), argv, "snapshot", false, json)?;
+            // Bind acknowledgement strictly to the captured session ID and handoff generation
+            // observed before capture, never re-resolving by name after printing.
+            let _ = crate::control::snapshotted_for(
+                &bs::dir(&root, &session_id),
+                &observed_control.since,
+                observed_control.handoff_gen,
+            );
 
             Ok(())
         }
@@ -88,7 +91,8 @@ pub fn run(action: Verb, json: bool) -> anyhow::Result<()> {
             "type",
             true,
             json,
-        ),
+        )
+        .map(|_| ()),
         Verb::Scroll { id, by } => send(
             id,
             vec![
@@ -146,10 +150,17 @@ fn open(
         }
         return Err(error);
     }
+    let (final_url, _title, _status) = read_page_meta(&session, &url, 15);
+    let session = bs::update_url_if_live(root, &session.id, &final_url).unwrap_or(session);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&session)?);
     } else {
-        println!("{} browser session {} on {url}", SUCCESS, label(&session));
+        println!(
+            "{} browser session {} on {}",
+            SUCCESS,
+            label(&session),
+            session.url
+        );
         print_summary(&session);
     }
     Ok(())
@@ -589,13 +600,14 @@ fn page(
     json: bool,
 ) -> anyhow::Result<()> {
     let shown = ab_argv.clone();
-    page_with(root, selector, ab_argv, shown, label, mutating, json)
+    page_with(root, selector, ab_argv, shown, label, mutating, json).map(|_| ())
 }
 
 /// The same, given how to run it and the argv to record (`shown`, which has
 /// placeholders where the run has credentials). Checks the control lock,
 /// records the verb before it acts, masks every session credential out of
 /// what comes back, and keeps the output in the session's artifacts.
+/// Returns the resolved session ID and the control state observed before capture.
 fn page_with(
     root: &Path,
     selector: Option<&str>,
@@ -604,9 +616,10 @@ fn page_with(
     label: &str,
     mutating: bool,
     json: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(String, crate::control::Control)> {
     let session = live_session(root, selector);
     let dir = bs::dir(root, &session.id);
+    let observed_control = crate::control::read(&dir);
     if let Some(explanation) = crate::control::check(&dir, mutating).explain() {
         anyhow::bail!("{explanation}");
     }
@@ -638,7 +651,7 @@ fn page_with(
             eprintln!("  (recorded to {})", p.display());
         }
     }
-    Ok(())
+    Ok((session.id, observed_control))
 }
 
 /// The action-log row a page verb writes before it acts. No record, no action,
@@ -818,20 +831,25 @@ fn proxy_open(
 ) -> anyhow::Result<()> {
     let session = live_session(root, selector);
     drive_to(root, &session, url)?;
-    let mut session = session;
-    session.url = url.to_string();
-    bs::write(root, &session)?;
+    let (final_url, title, status) = read_page_meta(&session, url, 15);
+    let session = bs::update_url_if_live(root, &session.id, &final_url)?;
     if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "ok": true, "session": session.id, "url": url,
+                "ok": true,
+                "session": session.id,
+                "url": final_url,
+                "requested_url": url,
+                "title": title,
+                "status": status,
             }))?
         );
     } else {
         println!(
-            "{} opened {url} through session {}",
+            "{} opened {} through session {}",
             SUCCESS,
+            final_url,
             label(&session)
         );
     }
@@ -1180,6 +1198,100 @@ fn browser_command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
+pub(crate) struct ReadOnceOutput {
+    pub snapshot: String,
+    pub limited: bool,
+    pub url: String,
+    pub title: String,
+    pub status: Option<u16>,
+}
+
+fn unquote_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(Value::String(s)) = serde_json::from_str::<Value>(trimmed) {
+        return s;
+    }
+    trimmed.to_string()
+}
+
+fn last_document_status(receipts_path: Option<&Path>, final_url: &str) -> Option<u16> {
+    let text = std::fs::read_to_string(receipts_path?).ok()?;
+    let target = final_url.split('#').next().unwrap_or(final_url);
+    let mut exact_match: Option<u16> = None;
+    let mut fallback_doc: Option<u16> = None;
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if row.get("phase").and_then(Value::as_str) != Some("response")
+            || row.get("allowed").and_then(Value::as_bool) != Some(true)
+            || row.get("initiator").and_then(Value::as_str) != Some("document")
+        {
+            continue;
+        }
+        let Some(status) = row
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+        else {
+            continue;
+        };
+        let row_url = row.get("url").and_then(Value::as_str).unwrap_or("");
+        if row_url.split('#').next().unwrap_or(row_url) == target {
+            exact_match = Some(status);
+        }
+        if !(300..400).contains(&status) {
+            fallback_doc = Some(status);
+        }
+    }
+    exact_match.or(fallback_doc)
+}
+
+fn read_page_meta(
+    session: &bs::Session,
+    requested_url: &str,
+    timeout_s: u64,
+) -> (String, String, Option<u16>) {
+    let meta_timeout = timeout_s.min(15).max(5);
+    let final_url = run_agent_browser_bounded(
+        session,
+        &["get".to_string(), "url".to_string()],
+        meta_timeout,
+    )
+    .ok()
+    .map(|(out, _)| unquote_scalar(&out))
+    .filter(|u| is_web_url(u))
+    .unwrap_or_else(|| requested_url.to_string());
+
+    let title = run_agent_browser_bounded(
+        session,
+        &["get".to_string(), "title".to_string()],
+        meta_timeout,
+    )
+    .ok()
+    .map(|(out, _)| unquote_scalar(&out))
+    .unwrap_or_default();
+
+    let nav_status = run_agent_browser_bounded(
+        session,
+        &[
+            "eval".to_string(),
+            "(() => { const n = performance.getEntriesByType('navigation')[0]; \
+             return n && typeof n.responseStatus === 'number' && n.responseStatus >= 100 \
+             ? String(n.responseStatus) : ''; })()"
+                .to_string(),
+        ],
+        meta_timeout,
+    )
+    .ok()
+    .and_then(|(out, _)| unquote_scalar(&out).trim().parse::<u16>().ok())
+    .filter(|&code| (100..600).contains(&code));
+
+    let status = nav_status
+        .or_else(|| last_document_status(session.logs.requests.as_deref(), &final_url));
+    (final_url, title, status)
+}
+
 /// Keep one-shot reads out of the caller's interactive registry. Avoid
 /// live_session here because it exits the process on an expired session.
 pub(crate) fn read_once(
@@ -1187,7 +1299,7 @@ pub(crate) fn read_once(
     allow: &[String],
     public_only: bool,
     timeout_s: u64,
-) -> anyhow::Result<(String, bool)> {
+) -> anyhow::Result<ReadOnceOutput> {
     let home = tempfile::Builder::new().prefix("jaynet-read-").tempdir()?;
     let step_timeout = timeout_s.saturating_add(10);
     let session = start_proxy(
@@ -1201,7 +1313,16 @@ pub(crate) fn read_once(
         },
     )?;
     let result = drive_to_bounded(home.path(), &session, url, step_timeout).and_then(|()| {
-        run_agent_browser_bounded(&session, &["snapshot".to_string()], step_timeout)
+        let (final_url, title, status) = read_page_meta(&session, url, step_timeout);
+        let (snapshot, limited) =
+            run_agent_browser_bounded(&session, &["snapshot".to_string()], step_timeout)?;
+        Ok(ReadOnceOutput {
+            snapshot,
+            limited,
+            url: final_url,
+            title,
+            status,
+        })
     });
     stop_engine(&session)?;
     result

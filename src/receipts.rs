@@ -76,13 +76,14 @@ impl Log {
         &self,
         method: String,
         url: String,
+        initiator: &'static str,
         denied_reason: Option<String>,
     ) -> io::Result<Request> {
         let request = Request {
             seq: self.next.fetch_add(1, Ordering::Relaxed),
             method,
             url,
-            initiator: "subresource",
+            initiator,
             allowed: denied_reason.is_none(),
             denied_reason,
             started: Instant::now(),

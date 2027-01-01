@@ -149,25 +149,7 @@ fn canonical_www_twin(url: &url::Url) -> Option<String> {
     })
 }
 
-fn challenge_reason(title: &str, text: &str) -> Option<&'static str> {
-    let title_lower = title.trim().to_ascii_lowercase();
-    for (needle, label) in [
-        ("just a moment", "interstitial_title"),
-        ("attention required! | cloudflare", "cloudflare_challenge"),
-        ("verify you are human", "human_verification"),
-        ("human verification", "human_verification"),
-        ("are you a robot", "bot_challenge"),
-        ("ddos-guard", "ddos_guard"),
-    ] {
-        if title_lower.contains(needle) {
-            return Some(label);
-        }
-    }
-    let trimmed = text.trim();
-    if trimmed.len() > 6000 {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
+fn body_challenge_reason(lower: &str) -> Option<&'static str> {
     for (needle, label) in [
         ("unfortunately, bots use duckduckgo too", "duckduckgo_captcha"),
         ("complete the following challenge", "captcha_challenge"),
@@ -193,6 +175,45 @@ fn challenge_reason(title: &str, text: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+fn challenge_reason(title: &str, text: &str) -> Option<&'static str> {
+    let trimmed = text.trim();
+    let lower = if trimmed.len() <= 6000 {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    };
+    let body_hit = lower.as_deref().and_then(body_challenge_reason);
+
+    let title_norm = title
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '…', '!', ' '])
+        .to_string();
+    // Exact normalized interstitial titles only: an article titled "Just a Moment in Time"
+    // must not be rejected as a Cloudflare waiting page.
+    if title_norm == "just a moment" {
+        return Some("interstitial_title");
+    }
+    if title_norm == "attention required! | cloudflare"
+        || title_norm.starts_with("attention required! | cloudflare")
+    {
+        return Some("cloudflare_challenge");
+    }
+    if title_norm == "ddos-guard" && (trimmed.len() <= 2500 || body_hit.is_some()) {
+        return Some("ddos_guard");
+    }
+    for (exact_title, label) in [
+        ("verify you are human", "human_verification"),
+        ("human verification", "human_verification"),
+        ("are you a robot", "bot_challenge"),
+    ] {
+        if title_norm == exact_title && (trimmed.len() <= 2500 || body_hit.is_some()) {
+            return Some(label);
+        }
+    }
+    body_hit
 }
 
 fn static_page(
@@ -331,17 +352,32 @@ pub fn run(options: Options, as_json: bool) -> Result<()> {
             );
             return Ok(());
         }
-        let (snapshot, limited) =
-            crate::browser::read_once(&target, &allow, public, options.timeout)?;
+        let out = crate::browser::read_once(&target, &allow, public, options.timeout)?;
+        let final_url = crate::web_url(&out.url)?;
+        ensure!(
+            policy.check(&final_url.parse()?).is_allowed(),
+            "final URL outside the granted origin"
+        );
+        if let Some(code) = out.status {
+            ensure!(
+                code != 202,
+                "page returned HTTP 202 (bot challenge / deferred response); try another source"
+            );
+            ensure!(
+                (200..300).contains(&code),
+                "page returned HTTP {}",
+                code
+            );
+        }
         (
             "chromium",
             "snapshot",
-            target,
-            String::new(),
+            final_url,
+            out.title,
             "full".into(),
-            None,
-            snapshot,
-            limited,
+            out.status,
+            out.snapshot,
+            out.limited,
         )
     };
     let clean = crate::output::scrub_text;
@@ -365,12 +401,13 @@ pub fn run(options: Options, as_json: bool) -> Result<()> {
     let (content, next) = chunk(&text, options.offset, options.max_chars as usize)?;
     let title = clean(&title);
     let source = clean(&source);
+    let requested = clean(&target);
     if as_json {
         println!(
             "{}",
             json!({
                 "engine":engine, "reason":reason, "status":status, "untrusted":true,
-                "url":source, "title":title,"scope":scope, (format):content,
+                "url":source, "requested_url":requested, "title":title,"scope":scope, (format):content,
                 "offset":options.offset,"next_offset":next, "digest":digest,
                 "renderer_truncated":limited,"truncated":limited || next.is_some()
             })
@@ -451,6 +488,21 @@ mod tests {
         );
         assert_eq!(
             challenge_reason("CAPTCHA - Wikipedia", "A CAPTCHA is a type of challenge-response test."),
+            None
+        );
+        // B-03: ordinary article titles containing "Just a Moment" or discussing verification
+        assert_eq!(
+            challenge_reason(
+                "Just a Moment in Time",
+                "This historical essay explores 19th-century photography."
+            ),
+            None
+        );
+        assert_eq!(
+            challenge_reason(
+                "How Human Verification Works on the Modern Web",
+                "Websites use cryptographic tokens and rate limits to distinguish automated traffic."
+            ),
             None
         );
         let long_article = format!("{} verify you are human", "real prose ".repeat(700));

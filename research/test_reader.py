@@ -14,9 +14,41 @@ BROWSER = ROOT / "target/debug/jaynet-browser"
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/first":
+            self.send_response(302)
+            self.send_header("Location", "/second")
+            self.end_headers()
+            return
+        if self.path == "/missing-img.png":
+            self.send_response(404)
+            self.send_header("Content-Type", "image/png")
+            self.end_headers()
+            return
         self.send_response(404 if self.path == "/missing" else 200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
+        if self.path == "/second":
+            self.wfile.write(b"<!doctype html><title>Second Page</title><main><h1>Arrived at second</h1></main>")
+            return
+        if self.path == "/client-nav":
+            self.wfile.write(
+                b"<!doctype html><title>Initial</title><main>Redirecting</main>"
+                b"<script>history.replaceState({}, '', '/second'); document.title='Client Title'; "
+                b"document.querySelector('main').textContent='Client navigated';</script>"
+            )
+            return
+        if self.path == "/subresource-404":
+            self.wfile.write(
+                b"<!doctype html><title>Valid With Broken Image</title>"
+                b"<main><h1>Article OK</h1><img src='/missing-img.png'></main>"
+            )
+            return
+        if self.path == "/moment-in-time":
+            self.wfile.write(
+                b"<!doctype html><title>Just a Moment in Time</title>"
+                b"<main><h1>Just a Moment in Time</h1><p>An ordinary historical essay.</p></main>"
+            )
+            return
         if self.path in ("/shell", "/empty"):
             self.wfile.write(b"<main>")
             if self.path == "/shell":
@@ -88,6 +120,31 @@ class ReaderTest(unittest.TestCase):
                 self.assertIn("Loading", read("--engine", "rust")["markdown"])
                 url = base + "missing"
                 self.assertIn("HTTP 404", read(fail=True))
+                # B-02: Chromium must also fail on a 404 main document, but succeed when only a subresource is 404
+                self.assertIn("HTTP 404", read("--engine", "chromium", fail=True))
+                url = base + "subresource-404"
+                sub_ok = read("--engine", "chromium")
+                self.assertEqual(sub_ok["status"], 200)
+                self.assertEqual(sub_ok["title"], "Valid With Broken Image")
+                self.assertIn("Article OK", sub_ok["snapshot"])
+                # B-01: 302 redirect and client-side nav report final URL and title, retaining requested_url
+                url = base + "first"
+                for eng in ("rust", "chromium"):
+                    redir = read("--engine", eng)
+                    self.assertEqual(redir["url"], base + "second")
+                    self.assertEqual(redir["requested_url"], base + "first")
+                    self.assertEqual(redir["title"], "Second Page")
+                    self.assertEqual(redir["status"], 200)
+                url = base + "client-nav"
+                cnav = read("--engine", "chromium")
+                self.assertEqual(cnav["url"], base + "second")
+                self.assertEqual(cnav["requested_url"], base + "client-nav")
+                self.assertEqual(cnav["title"], "Client Title")
+                # B-03: valid article titled "Just a Moment in Time" is not rejected as a challenge
+                url = base + "moment-in-time"
+                art = read()
+                self.assertEqual(art["status"], 200)
+                self.assertEqual(art["title"], "Just a Moment in Time")
             finally:
                 server.shutdown()
 

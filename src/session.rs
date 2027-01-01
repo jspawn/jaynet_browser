@@ -325,13 +325,48 @@ impl Default for Confinement {
     }
 }
 
-pub fn write(root: &Path, session: &Session) -> anyhow::Result<()> {
+fn lock_session(root: &Path, id: &str) -> anyhow::Result<fs::File> {
+    anyhow::ensure!(id_is_one_component(id), "invalid session id");
+    let lock_path = dir(root, id).join(".session.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn write_unlocked(root: &Path, session: &Session) -> anyhow::Result<()> {
     anyhow::ensure!(id_is_one_component(&session.id), "invalid session id");
     let dir = dir(root, &session.id);
     let tmp = dir.join(format!(".session-{}.tmp", std::process::id()));
     fs::write(&tmp, serde_json::to_vec_pretty(session)?)?;
     fs::rename(tmp, dir.join(RECORD))?;
     Ok(())
+}
+
+pub fn write(root: &Path, session: &Session) -> anyhow::Result<()> {
+    let _lock = lock_session(root, &session.id)?;
+    write_unlocked(root, session)
+}
+
+/// Update navigation metadata only if the session record on disk is still live.
+/// Prevents a delayed navigation write from resurrecting a closed or expired session.
+pub fn update_url_if_live(root: &Path, id: &str, url: &str) -> anyhow::Result<Session> {
+    let _lock = lock_session(root, id)?;
+    let mut current = read(root, id)?;
+    if !current.state.is_live() {
+        return Err(anyhow::anyhow!(SessionGone::Ended {
+            state: current.state,
+            reason: current.end_reason,
+            id: current.id,
+        }));
+    }
+    current.url = url.to_string();
+    write_unlocked(root, &current)?;
+    Ok(current)
 }
 
 pub fn read(root: &Path, id: &str) -> anyhow::Result<Session> {
@@ -450,14 +485,21 @@ impl std::fmt::Display for SessionGone {
 impl std::error::Error for SessionGone {}
 
 pub fn end(root: &Path, session: &mut Session, state: State, reason: &str) {
-    if !session.state.is_live() {
+    let Ok(_lock) = lock_session(root, &session.id) else {
+        return;
+    };
+    let mut current = read(root, &session.id).unwrap_or_else(|_| session.clone());
+    if !current.state.is_live() {
+        *session = current;
         return;
     }
-    session.state = state;
-    session.ended_at = Some(now());
-    session.end_reason = Some(reason.to_string());
-    session.control = Control::default();
-    let _ = write(root, session);
+    current.state = state;
+    current.ended_at = Some(now());
+    current.end_reason = Some(reason.to_string());
+    current.control = Control::default();
+    if write_unlocked(root, &current).is_ok() {
+        *session = current;
+    }
 }
 
 pub fn expire_due(root: &Path) -> Result<Vec<Session>, anyhow::Error> {
@@ -506,5 +548,62 @@ mod tests {
             assert!(!id_is_one_component(id));
         }
         assert!(id_is_one_component("br_1abc23"));
+    }
+
+    fn dummy_session(id: &str, url: &str) -> Session {
+        Session {
+            id: id.into(),
+            name: Some("work".into()),
+            engine: Engine::Chromium,
+            url: url.into(),
+            started_at: now(),
+            expires_at: None,
+            ended_at: None,
+            state: State::Live,
+            end_reason: None,
+            project: None,
+            restored_from: None,
+            storage: Storage::Ephemeral,
+            identity: String::new(),
+            identity_digest: String::new(),
+            policy_digest: "sha256:test".into(),
+            scope_digest: String::new(),
+            placement: Placement::Host,
+            lane: Lane::ProxyObserved,
+            confinement: Confinement::Process,
+            enclosing_box: None,
+            control: Control::default(),
+            logs: Logs {
+                actions: None,
+                requests: None,
+            },
+            permissive_cors: false,
+            proxy: None,
+        }
+    }
+
+    #[test]
+    fn late_navigation_cannot_resurrect_closed_or_expired_session() {
+        let root = tempfile::tempdir().unwrap();
+        for (state, reason) in [
+            (State::Closed, "closed by the user"),
+            (State::Expired, "the session's time limit passed"),
+        ] {
+            let id = new_id(root.path()).unwrap();
+            let mut s = dummy_session(&id, "https://example.org/start");
+            write(root.path(), &s).unwrap();
+            // Live update works while live
+            let updated = update_url_if_live(root.path(), &id, "https://example.org/mid").unwrap();
+            assert_eq!(updated.url, "https://example.org/mid");
+            // Session transitions to terminal state
+            end(root.path(), &mut s, state, reason);
+            // Delayed navigation write must fail and keep original terminal state/reason
+            let err = update_url_if_live(root.path(), &id, "https://example.org/late").unwrap_err();
+            assert!(err.to_string().contains(state.describe()));
+            let on_disk = read(root.path(), &id).unwrap();
+            assert_eq!(on_disk.state, state);
+            assert_eq!(on_disk.end_reason.as_deref(), Some(reason));
+            assert_eq!(on_disk.url, "https://example.org/mid");
+        }
     }
 }

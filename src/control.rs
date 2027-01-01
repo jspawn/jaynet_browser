@@ -24,6 +24,8 @@ pub struct Control {
     pub since: String,
     #[serde(default)]
     pub needs_resnapshot: bool,
+    #[serde(default)]
+    pub handoff_gen: u64,
 }
 
 impl Default for Control {
@@ -32,6 +34,7 @@ impl Default for Control {
             holder: Holder::Agent,
             since: now(),
             needs_resnapshot: false,
+            handoff_gen: 0,
         }
     }
 }
@@ -63,11 +66,19 @@ pub fn read(env_dir: &Path) -> Control {
     }
 }
 
-pub fn snapshotted(env_dir: &Path) -> Result<Control, anyhow::Error> {
+pub fn snapshotted_for(
+    env_dir: &Path,
+    expected_since: &str,
+    expected_gen: u64,
+) -> Result<Control, anyhow::Error> {
     let lock = std::fs::File::open(env_dir)?;
     lock.lock()?;
     let mut c = read(env_dir);
-    if c.holder == Holder::Human || !c.needs_resnapshot {
+    if c.holder == Holder::Human
+        || !c.needs_resnapshot
+        || c.since != expected_since
+        || c.handoff_gen != expected_gen
+    {
         return Ok(c);
     }
     c.needs_resnapshot = false;
@@ -113,4 +124,56 @@ pub fn check(env_dir: &Path, mutating: bool) -> Verdict {
         return Verdict::NeedsResnapshot;
     }
     Verdict::Allowed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshotted_for_ignores_newer_handoff_or_different_session() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let initial = Control {
+            holder: Holder::Agent,
+            since: "2027-01-01T10:00:00Z".into(),
+            needs_resnapshot: true,
+            handoff_gen: 1,
+        };
+        std::fs::write(
+            dir1.path().join(CONTROL_JSON),
+            serde_json::to_vec(&initial).unwrap(),
+        )
+        .unwrap();
+
+        // Simulate a newer handoff arriving between snapshot capture and ack.
+        let newer = Control {
+            holder: Holder::Agent,
+            since: "2027-01-01T10:01:00Z".into(),
+            needs_resnapshot: true,
+            handoff_gen: 2,
+        };
+        std::fs::write(
+            dir1.path().join(CONTROL_JSON),
+            serde_json::to_vec(&newer).unwrap(),
+        )
+        .unwrap();
+        let after = snapshotted_for(dir1.path(), &initial.since, initial.handoff_gen).unwrap();
+        assert!(after.needs_resnapshot);
+        assert!(read(dir1.path()).needs_resnapshot);
+
+        // Matching the newer generation clears it cleanly.
+        let cleared = snapshotted_for(dir1.path(), &newer.since, newer.handoff_gen).unwrap();
+        assert!(!cleared.needs_resnapshot);
+        assert!(!read(dir1.path()).needs_resnapshot);
+
+        // Same-name replacement in another session dir keeps its fresh-snapshot requirement.
+        std::fs::write(
+            dir2.path().join(CONTROL_JSON),
+            serde_json::to_vec(&newer).unwrap(),
+        )
+        .unwrap();
+        let _ = snapshotted_for(dir1.path(), &newer.since, newer.handoff_gen).unwrap();
+        assert!(read(dir2.path()).needs_resnapshot);
+    }
 }

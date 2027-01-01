@@ -87,7 +87,25 @@ impl Handler {
             } else {
                 Some("Invalid URL".into())
             };
-        let Ok(record) = self.log.begin(parts.method.to_string(), url, reason) else {
+        let initiator = if parts
+            .headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("document"))
+            && parts
+                .headers
+                .get("sec-fetch-mode")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("navigate"))
+        {
+            "document"
+        } else {
+            "subresource"
+        };
+        let Ok(record) = self
+            .log
+            .begin(parts.method.to_string(), url, initiator, reason)
+        else {
             return error(StatusCode::INSUFFICIENT_STORAGE);
         };
         if record.denied_reason.is_some() {
@@ -165,6 +183,7 @@ impl Handler {
         let Ok(record) = self.log.begin(
             "CONNECT".into(),
             target,
+            "subresource",
             (!allowed).then(|| "CONNECT refused".into()),
         ) else {
             return Ok(error(StatusCode::INSUFFICIENT_STORAGE));
