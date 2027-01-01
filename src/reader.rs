@@ -37,6 +37,12 @@ pub struct Options {
     /// Reject changed content when continuing a previous read.
     #[arg(long)]
     expect_digest: Option<String>,
+    /// Additional allowed origins or *.domain grants for redirects or assets.
+    #[arg(long)]
+    allow: Vec<String>,
+    /// Maximum seconds to wait for the page load.
+    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(5..=60))]
+    timeout: u64,
     /// Force public-only mode even in a local test environment.
     #[arg(long)]
     no_loopback: bool,
@@ -118,7 +124,85 @@ fn shell_reason(text: &str) -> Option<&'static str> {
     (placeholder || requires_js).then_some("script_shell")
 }
 
-fn static_page(binary: PathBuf, options: &Options, url: &url::Url, public: bool) -> Result<Page> {
+fn canonical_www_twin(url: &url::Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let url::Host::Domain(raw) = url.host()? else {
+        return None;
+    };
+    let host = raw.trim_end_matches('.');
+    if host.is_empty() || crate::policy::is_loopback(host) || !host.contains('.') {
+        return None;
+    }
+    let twin = if let Some(bare) = host.strip_prefix("www.") {
+        if !bare.contains('.') {
+            return None;
+        }
+        bare.to_string()
+    } else {
+        format!("www.{host}")
+    };
+    Some(match url.port() {
+        Some(port) => format!("{}://{twin}:{port}", url.scheme()),
+        None => format!("{}://{twin}", url.scheme()),
+    })
+}
+
+fn challenge_reason(title: &str, text: &str) -> Option<&'static str> {
+    let title_lower = title.trim().to_ascii_lowercase();
+    for (needle, label) in [
+        ("just a moment", "interstitial_title"),
+        ("attention required! | cloudflare", "cloudflare_challenge"),
+        ("verify you are human", "human_verification"),
+        ("human verification", "human_verification"),
+        ("are you a robot", "bot_challenge"),
+        ("ddos-guard", "ddos_guard"),
+    ] {
+        if title_lower.contains(needle) {
+            return Some(label);
+        }
+    }
+    let trimmed = text.trim();
+    if trimmed.len() > 6000 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for (needle, label) in [
+        ("unfortunately, bots use duckduckgo too", "duckduckgo_captcha"),
+        ("complete the following challenge", "captcha_challenge"),
+        ("select all squares containing", "captcha_challenge"),
+        ("select all images with", "captcha_challenge"),
+        ("verify you are human", "human_verification"),
+        ("please verify you are a human", "human_verification"),
+        ("prove you are human", "human_verification"),
+        ("checking your browser before accessing", "browser_check"),
+        ("checking if the site connection is secure", "browser_check"),
+        ("making sure you're not a bot", "bot_challenge"),
+        ("making sure you are not a bot", "bot_challenge"),
+        ("performing security verification", "security_verification"),
+        ("enable javascript and cookies to continue", "js_cookie_challenge"),
+        ("cf-challenge", "cloudflare_challenge"),
+        ("challenge-platform", "cloudflare_challenge"),
+        ("complete the captcha", "captcha_challenge"),
+        ("solve the captcha", "captcha_challenge"),
+        ("enter the captcha", "captcha_challenge"),
+    ] {
+        if lower.contains(needle) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn static_page(
+    binary: PathBuf,
+    options: &Options,
+    url: &url::Url,
+    allow: &[String],
+    public: bool,
+) -> Result<Page> {
+    let timeout_s = options.timeout.to_string();
     let mut cmd = Command::new(binary);
     cmd.env_clear()
         .env("LANG", "C.UTF-8")
@@ -131,17 +215,28 @@ fn static_page(binary: PathBuf, options: &Options, url: &url::Url, public: bool)
             "--max-requests",
             "100",
             "--navigation-seconds",
-            "30",
+            &timeout_s,
             "--max-load-seconds",
-            "30",
+            &timeout_s,
             "--allow",
             &url.origin().ascii_serialization(),
         ]);
+    for grant in allow {
+        if grant.contains("://") {
+            cmd.args(["--allow", grant]);
+        } else {
+            cmd.args(["--allow", &format!("https://{grant}")]);
+        }
+    }
     if public {
         cmd.arg("--no-loopback");
     }
-    let output = crate::browser::bounded(cmd.arg("--").arg(url.as_str()), None, 45)
-        .context("could not start Rust renderer")?;
+    let output = crate::browser::bounded(
+        cmd.arg("--").arg(url.as_str()),
+        None,
+        options.timeout.saturating_add(5),
+    )
+    .context("could not start Rust renderer")?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         let msg = error.lines().last().unwrap_or("renderer failed");
@@ -156,6 +251,10 @@ fn static_page(binary: PathBuf, options: &Options, url: &url::Url, public: bool)
     let page: Page = serde_json::from_slice(&output.stdout)
         .context("unexpected renderer response, rebuild the patched renderer")?;
     ensure!(
+        page.status != 202,
+        "page returned HTTP 202 (bot challenge / deferred response); try another source"
+    );
+    ensure!(
         (200..300).contains(&page.status),
         "page returned HTTP {}",
         page.status
@@ -168,7 +267,13 @@ pub fn run(options: Options, as_json: bool) -> Result<()> {
     let url = url::Url::parse(&target)?;
     let public =
         options.no_loopback || env::var("JAYNET_BROWSER_ALLOW_LOOPBACK").as_deref() != Ok("1");
-    let policy = crate::policy::build(&[], &target, public)?;
+    let mut allow = options.allow.clone();
+    if let Some(twin) = canonical_www_twin(&url)
+        && !allow.contains(&twin)
+    {
+        allow.push(twin);
+    }
+    let policy = crate::policy::build(&allow, &target, public)?;
     if let Some(reason) = policy.check(&url).reason() {
         anyhow::bail!("{reason}")
     }
@@ -176,12 +281,17 @@ pub fn run(options: Options, as_json: bool) -> Result<()> {
     let mut page = None;
     if options.engine != Engine::Chromium {
         if let Some(binary) = renderer()? {
-            let doc = static_page(binary, &options, &url, public)?;
+            let doc = static_page(binary, &options, &url, &allow, public)?;
             let final_url = crate::web_url(&doc.url)?;
             ensure!(
                 policy.check(&final_url.parse()?).is_allowed(),
                 "final URL outside the granted origin"
             );
+            if let Some(marker) = challenge_reason(&doc.title, &doc.markdown) {
+                anyhow::bail!(
+                    "page returned a bot challenge / CAPTCHA ({marker}); try another source"
+                );
+            }
             if options.engine == Engine::Auto
                 && let Some(why) = shell_reason(&doc.markdown)
             {
@@ -221,7 +331,8 @@ pub fn run(options: Options, as_json: bool) -> Result<()> {
             );
             return Ok(());
         }
-        let (snapshot, limited) = crate::browser::read_once(&target, public)?;
+        let (snapshot, limited) =
+            crate::browser::read_once(&target, &allow, public, options.timeout)?;
         (
             "chromium",
             "snapshot",
@@ -244,6 +355,9 @@ pub fn run(options: Options, as_json: bool) -> Result<()> {
         !text.trim().is_empty(),
         "empty page, try a Chromium screenshot"
     );
+    if let Some(marker) = challenge_reason(&title, &text) {
+        anyhow::bail!("page returned a bot challenge / CAPTCHA ({marker}); try another source");
+    }
     let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
     if let Some(expected) = options.expect_digest {
         ensure!(digest == expected, "page changed, restart at offset 0");
@@ -317,5 +431,49 @@ mod tests {
         }
         assert_eq!(out, text);
         assert!(chunk(text, 100, 5).is_err());
+    }
+    #[test]
+    fn detects_bot_challenges_without_flagging_articles() {
+        assert_eq!(
+            challenge_reason(
+                "DuckDuckGo",
+                "Unfortunately, bots use DuckDuckGo too. Please complete the following challenge."
+            ),
+            Some("duckduckgo_captcha")
+        );
+        assert_eq!(
+            challenge_reason("Just a moment...", "Checking if the site connection is secure"),
+            Some("interstitial_title")
+        );
+        assert_eq!(
+            challenge_reason("", "Please verify you are human to continue."),
+            Some("human_verification")
+        );
+        assert_eq!(
+            challenge_reason("CAPTCHA - Wikipedia", "A CAPTCHA is a type of challenge-response test."),
+            None
+        );
+        let long_article = format!("{} verify you are human", "real prose ".repeat(700));
+        assert_eq!(challenge_reason("Security Notes", &long_article), None);
+    }
+    #[test]
+    fn computes_canonical_www_twin_for_public_domains_only() {
+        assert_eq!(
+            canonical_www_twin(&"https://example.org/path".parse().unwrap()).as_deref(),
+            Some("https://www.example.org")
+        );
+        assert_eq!(
+            canonical_www_twin(&"https://www.example.org:8443/path".parse().unwrap()).as_deref(),
+            Some("https://example.org:8443")
+        );
+        for url in [
+            "http://127.0.0.1:8080/",
+            "http://localhost:8080/",
+            "http://[::1]:8080/",
+            "https://intranet/",
+            "https://www.com/",
+        ] {
+            assert_eq!(canonical_www_twin(&url.parse().unwrap()), None, "{url}");
+        }
     }
 }

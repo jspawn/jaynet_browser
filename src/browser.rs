@@ -514,6 +514,14 @@ fn run_agent_browser(
     session: &bs::Session,
     command_argv: &[String],
 ) -> anyhow::Result<(String, bool)> {
+    run_agent_browser_bounded(session, command_argv, 45)
+}
+
+fn run_agent_browser_bounded(
+    session: &bs::Session,
+    command_argv: &[String],
+    timeout_s: u64,
+) -> anyhow::Result<(String, bool)> {
     for (i, arg) in command_argv.iter().enumerate().skip(1) {
         let fixed = matches!(
             (command_argv[0].as_str(), arg.as_str()),
@@ -548,7 +556,7 @@ fn run_agent_browser(
     let output = bounded(
         &mut command,
         Some(json!([command_argv]).to_string().as_bytes()),
-        45,
+        timeout_s,
     )?;
     // What a page composed, on its way to a terminal and a model: escapes and
     // control characters go, the same as from every other reply.
@@ -771,6 +779,15 @@ fn sandbox_hint(stderr: &str) -> String {
 /// never passes the session's proxy, so it would be neither checked nor
 /// recorded, and `file:` reads this machine's files into the page.
 fn drive_to(root: &Path, session: &bs::Session, url: &str) -> anyhow::Result<()> {
+    drive_to_bounded(root, session, url, 45)
+}
+
+fn drive_to_bounded(
+    root: &Path,
+    session: &bs::Session,
+    url: &str,
+    timeout_s: u64,
+) -> anyhow::Result<()> {
     if !is_web_url(url) && !url.trim().eq_ignore_ascii_case("about:blank") {
         anyhow::bail!(
             "a session goes to http:// and https:// URLs, not {url:?}: anything else never \
@@ -783,7 +800,11 @@ fn drive_to(root: &Path, session: &bs::Session, url: &str) -> anyhow::Result<()>
         anyhow::bail!("{explanation}");
     }
     begin_page_action(session, "navigate", Some(url))?;
-    let outcome = run_agent_browser(session, &["open".to_string(), url.to_string()]);
+    let outcome = run_agent_browser_bounded(
+        session,
+        &["open".to_string(), url.to_string()],
+        timeout_s,
+    );
     record_page_action(session, "navigate", Some(url), outcome.as_ref().err());
     outcome.map(|_| ())
 }
@@ -1161,20 +1182,27 @@ fn browser_command(path: impl AsRef<std::ffi::OsStr>) -> Command {
 
 /// Keep one-shot reads out of the caller's interactive registry. Avoid
 /// live_session here because it exits the process on an expired session.
-pub(crate) fn read_once(url: &str, public_only: bool) -> anyhow::Result<(String, bool)> {
+pub(crate) fn read_once(
+    url: &str,
+    allow: &[String],
+    public_only: bool,
+    timeout_s: u64,
+) -> anyhow::Result<(String, bool)> {
     let home = tempfile::Builder::new().prefix("jaynet-read-").tempdir()?;
+    let step_timeout = timeout_s.saturating_add(10);
     let session = start_proxy(
         home.path(),
         url,
         None,
         &Grants {
-            allow: Vec::new(),
+            allow: allow.to_vec(),
             no_loopback: public_only,
-            expires_in: 90,
+            expires_in: timeout_s.saturating_add(30).max(45),
         },
     )?;
-    let result = drive_to(home.path(), &session, url)
-        .and_then(|()| run_agent_browser(&session, &["snapshot".to_string()]));
+    let result = drive_to_bounded(home.path(), &session, url, step_timeout).and_then(|()| {
+        run_agent_browser_bounded(&session, &["snapshot".to_string()], step_timeout)
+    });
     stop_engine(&session)?;
     result
 }
