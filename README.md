@@ -1,6 +1,6 @@
 # JayNet Browser
 
-**v0.4.3** · 2027-01-02 · Reader metadata and session guidance. This patch also applies Rust formatting to the v0.4.2 fixes.
+**v0.4.4** · 2027-01-02 · Document `browser read` CLI options (`--allow`, `--timeout`, `--no-loopback`) and JayNet Orchestrator `v1.88+` integration details.
 
 A local Chromium and Rust Markdown command-line client for named research sessions. It runs on its own
 or as a subprocess of [JayNet Orchestrator](https://github.com/jspawn/jaynet_orchestrator), independently of the installed H5i command. It does not
@@ -86,25 +86,33 @@ status when the navigation response was unavailable. One-shot references
 expire when the browser closes.
 
 The default chunk holds up to 12,000 Unicode characters. Adjust
-`--max-chars` from 1 to 24,000. When `next_offset` is non-null, repeat the
+`--max-chars` from 1 to 24,000. Pass `--timeout <seconds>` (default `15`) to
+bound page load time, `--allow <origin>` (repeatable, supports `*.domain`) to
+grant additional redirect or asset origins, and `--no-loopback` to force
+public-only mode even when `JAYNET_BROWSER_ALLOW_LOOPBACK=1` is set in a local
+test environment. When `next_offset` is non-null, repeat the
 same command with `--offset <next_offset> --expect-digest <digest>`. Reads
 refetch the page. A changed content digest rejects the continuation. Join
 chunks without inserting separators. A chunk can split a table or code
 block. If `renderer_truncated` is true, the renderer reached its 256 KiB
 budget and additional offsets cannot recover the missing content.
 
-Both routes grant only the target origin and disable loopback by default.
+Both routes grant only the target origin (plus any explicit `--allow` grants)
+and disable loopback by default.
 Rust uses an independent broker with a 100-request budget and a 30-second
 navigation budget. Chromium uses a temporary session registry and a proxy
 with a 90-second expiry.
 
-With the updated JayNet development plugin, `browser.browse` action `read`
-uses the same decision and manages Chromium cleanup itself. Extra origin
-grants and active eval integrity contexts keep the existing browser route.
-For charts or visual inspection, `return_image=true` requests a Chromium
-snapshot plus a screenshot under the model's vision and pixel limits. Plain
-`web.fetch`, explicit JavaScript rendering and Playwright eval handling keep
-their existing behavior.
+In [JayNet Orchestrator](https://github.com/jspawn/jaynet_orchestrator)
+(`v1.87+`), `browser.browse` action `read` uses the same auto-routing decision
+and manages Chromium cleanup itself, while `tools.web.render.backend` (`auto`
+or `jaynet`) routes `web.fetch(js=true)` and ordinary screenshots through
+`jaynet-browser`. Extra origin grants and active eval integrity contexts keep
+the existing Playwright browser route. For charts or visual inspection,
+`return_image=true` requests a Chromium snapshot plus a screenshot under the
+model's vision and pixel limits. Plain `web.fetch` (including targeted
+`web.fetch(find=...)`), explicit JavaScript rendering and Playwright eval
+handling keep their existing behavior.
 
 ## Session boundaries
 
