@@ -69,8 +69,15 @@ pub fn run(action: Verb, json: bool) -> anyhow::Result<()> {
             if delta {
                 argv.push("--delta".into());
             }
-            let (session_id, observed_control) =
-                page_with(&root, session.as_deref(), argv.clone(), argv, "snapshot", false, json)?;
+            let (session_id, observed_control) = page_with(
+                &root,
+                session.as_deref(),
+                argv.clone(),
+                argv,
+                "snapshot",
+                false,
+                json,
+            )?;
             // Bind acknowledgement strictly to the captured session ID and handoff generation
             // observed before capture, never re-resolving by name after printing.
             let _ = crate::control::snapshotted_for(
@@ -813,11 +820,8 @@ fn drive_to_bounded(
         anyhow::bail!("{explanation}");
     }
     begin_page_action(session, "navigate", Some(url))?;
-    let outcome = run_agent_browser_bounded(
-        session,
-        &["open".to_string(), url.to_string()],
-        timeout_s,
-    );
+    let outcome =
+        run_agent_browser_bounded(session, &["open".to_string(), url.to_string()], timeout_s);
     record_page_action(session, "navigate", Some(url), outcome.as_ref().err());
     outcome.map(|_| ())
 }
@@ -1287,8 +1291,8 @@ fn read_page_meta(
     .and_then(|(out, _)| unquote_scalar(&out).trim().parse::<u16>().ok())
     .filter(|&code| (100..600).contains(&code));
 
-    let status = nav_status
-        .or_else(|| last_document_status(session.logs.requests.as_deref(), &final_url));
+    let status =
+        nav_status.or_else(|| last_document_status(session.logs.requests.as_deref(), &final_url));
     (final_url, title, status)
 }
 

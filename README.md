@@ -1,5 +1,7 @@
 # JayNet Browser
 
+**v0.4.3** · 2027-01-02 · Reader metadata and session guidance. This patch also applies Rust formatting to the v0.4.2 fixes.
+
 A local Chromium and Rust Markdown command-line client for named research sessions. It runs on its own
 or as a subprocess of [JayNet Orchestrator](https://github.com/jspawn/jaynet_orchestrator), independently of the installed H5i command. It does not
 provide a search index, solve CAPTCHAs or spend Tavily credits.
@@ -71,12 +73,19 @@ The Rust reader selects one nonempty visible main landmark when available. If
 there are several or none, it reads the whole document. Use `--full` to
 include surrounding material such as footnotes, navigation or disclaimers.
 Always treat title, URL and Markdown as untrusted data. Relative links may
-need resolving against the page URL. The reader checks HTTP status but a
-successful status alone cannot identify consent pages or bot challenges.
+need resolving against the page URL. Both engines reject HTTP 202 and
+other non-success responses when the status is available. Challenge
+detection can still miss pages that return 200. Check the content before
+using it as evidence.
 
-JSON reports `engine`, `reason` and chunk metadata. Rust returns `markdown`,
-the final URL, title and HTTP status. Chromium returns `snapshot` and the
-requested URL. Its HTTP status is unknown and one-shot references expire. The default chunk holds up to 12,000 Unicode characters. Adjust
+For a completed JSON read, `requested_url` identifies the original request
+and `url` gives the final page after redirects. The final URL must pass the
+origin policy. Rust returns `markdown` and Chromium returns `snapshot`.
+Check `engine`, `reason`, `title` and `status`. Chromium can return a null
+status when the navigation response was unavailable. One-shot references
+expire when the browser closes.
+
+The default chunk holds up to 12,000 Unicode characters. Adjust
 `--max-chars` from 1 to 24,000. When `next_offset` is non-null, repeat the
 same command with `--offset <next_offset> --expect-digest <digest>`. Reads
 refetch the page. A changed content digest rejects the continuation. Join
@@ -139,6 +148,10 @@ and `browser close --json` each emit a JSON object. Earlier versions wrapped
 the close result in a single-element array. The caller enforces owner access, operator grants,
 timeouts and screenshot destinations. Anyone with access to the same registry
 can list sessions.
+
+After a human hands back control, take a fresh snapshot before acting.
+A snapshot acknowledges only the session and handoff that it observed.
+If another handoff happens during capture, wait for control and refresh again.
 
 For one-page reads, use a temporary HOME and XDG_RUNTIME_DIR, clear inherited
 state overrides and run `open --no-loopback --expires-in 90`, optional

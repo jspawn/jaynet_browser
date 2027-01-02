@@ -151,7 +151,10 @@ fn canonical_www_twin(url: &url::Url) -> Option<String> {
 
 fn body_challenge_reason(lower: &str) -> Option<&'static str> {
     for (needle, label) in [
-        ("unfortunately, bots use duckduckgo too", "duckduckgo_captcha"),
+        (
+            "unfortunately, bots use duckduckgo too",
+            "duckduckgo_captcha",
+        ),
         ("complete the following challenge", "captcha_challenge"),
         ("select all squares containing", "captcha_challenge"),
         ("select all images with", "captcha_challenge"),
@@ -163,7 +166,10 @@ fn body_challenge_reason(lower: &str) -> Option<&'static str> {
         ("making sure you're not a bot", "bot_challenge"),
         ("making sure you are not a bot", "bot_challenge"),
         ("performing security verification", "security_verification"),
-        ("enable javascript and cookies to continue", "js_cookie_challenge"),
+        (
+            "enable javascript and cookies to continue",
+            "js_cookie_challenge",
+        ),
         ("cf-challenge", "cloudflare_challenge"),
         ("challenge-platform", "cloudflare_challenge"),
         ("complete the captcha", "captcha_challenge"),
@@ -363,11 +369,7 @@ pub fn run(options: Options, as_json: bool) -> Result<()> {
                 code != 202,
                 "page returned HTTP 202 (bot challenge / deferred response); try another source"
             );
-            ensure!(
-                (200..300).contains(&code),
-                "page returned HTTP {}",
-                code
-            );
+            ensure!((200..300).contains(&code), "page returned HTTP {}", code);
         }
         (
             "chromium",
@@ -479,7 +481,10 @@ mod tests {
             Some("duckduckgo_captcha")
         );
         assert_eq!(
-            challenge_reason("Just a moment...", "Checking if the site connection is secure"),
+            challenge_reason(
+                "Just a moment...",
+                "Checking if the site connection is secure"
+            ),
             Some("interstitial_title")
         );
         assert_eq!(
@@ -487,7 +492,10 @@ mod tests {
             Some("human_verification")
         );
         assert_eq!(
-            challenge_reason("CAPTCHA - Wikipedia", "A CAPTCHA is a type of challenge-response test."),
+            challenge_reason(
+                "CAPTCHA - Wikipedia",
+                "A CAPTCHA is a type of challenge-response test."
+            ),
             None
         );
         // B-03: ordinary article titles containing "Just a Moment" or discussing verification
