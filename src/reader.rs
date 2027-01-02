@@ -97,6 +97,13 @@ fn chunk(text: &str, offset: usize, limit: usize) -> Result<(&str, Option<usize>
     Ok((piece, Some(offset + piece.chars().count())))
 }
 
+fn is_placeholder_line(line: &str) -> bool {
+    matches!(
+        line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '.' | '…' | '!')),
+        "" | "loading" | "please wait" | "loading content" | "loading page"
+    )
+}
+
 fn shell_reason(text: &str) -> Option<&'static str> {
     let text = text.trim();
     if text.is_empty() {
@@ -106,22 +113,36 @@ fn shell_reason(text: &str) -> Option<&'static str> {
         return None;
     }
     let lower = text.to_ascii_lowercase();
-    let placeholder = lower.lines().all(|line| {
-        matches!(
-            line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '.' | '…' | '!')),
-            "" | "loading" | "please wait" | "loading content" | "loading page"
-        )
-    });
-    let requires_js = [
+    let placeholder = lower.lines().all(is_placeholder_line);
+    if placeholder {
+        return Some("script_shell");
+    }
+    const JS_HINTS: [&str; 5] = [
         "enable javascript to",
         "javascript is required",
         "requires javascript",
         "javascript must be enabled",
         "javascript is disabled",
-    ]
-    .iter()
-    .any(|hint| lower.contains(hint));
-    (placeholder || requires_js).then_some("script_shell")
+    ];
+    let mut saw_js_shell_clause = false;
+    let mut substantive_alnum = 0usize;
+    for raw_clause in lower.split(['\n', '.', '!', '?']) {
+        let clause = raw_clause.trim();
+        if clause.is_empty() || is_placeholder_line(clause) {
+            continue;
+        }
+        let has_hint = JS_HINTS.iter().any(|hint| clause.contains(hint));
+        let is_optional_or_question = clause.contains("optional")
+            || clause.starts_with("is javascript")
+            || clause.starts_with("does ")
+            || clause.starts_with("why ");
+        if has_hint && !is_optional_or_question {
+            saw_js_shell_clause = true;
+        } else {
+            substantive_alnum += clause.chars().filter(|c| c.is_alphanumeric()).count();
+        }
+    }
+    (saw_js_shell_clause && substantive_alnum < 24).then_some("script_shell")
 }
 
 fn canonical_www_twin(url: &url::Url) -> Option<String> {
@@ -149,38 +170,69 @@ fn canonical_www_twin(url: &url::Url) -> Option<String> {
     })
 }
 
-fn body_challenge_reason(lower: &str) -> Option<&'static str> {
+fn strong_body_challenge_reason(lower: &str) -> Option<&'static str> {
     for (needle, label) in [
         (
             "unfortunately, bots use duckduckgo too",
             "duckduckgo_captcha",
         ),
-        ("complete the following challenge", "captcha_challenge"),
         ("select all squares containing", "captcha_challenge"),
         ("select all images with", "captcha_challenge"),
-        ("verify you are human", "human_verification"),
-        ("please verify you are a human", "human_verification"),
-        ("prove you are human", "human_verification"),
         ("checking your browser before accessing", "browser_check"),
         ("checking if the site connection is secure", "browser_check"),
-        ("making sure you're not a bot", "bot_challenge"),
-        ("making sure you are not a bot", "bot_challenge"),
-        ("performing security verification", "security_verification"),
         (
             "enable javascript and cookies to continue",
             "js_cookie_challenge",
         ),
         ("cf-challenge", "cloudflare_challenge"),
         ("challenge-platform", "cloudflare_challenge"),
-        ("complete the captcha", "captcha_challenge"),
-        ("solve the captcha", "captcha_challenge"),
-        ("enter the captcha", "captcha_challenge"),
     ] {
         if lower.contains(needle) {
             return Some(label);
         }
     }
     None
+}
+
+fn weak_body_challenge_reason(lower: &str) -> Option<(&'static str, &'static str)> {
+    for (needle, label) in [
+        ("complete the following challenge", "captcha_challenge"),
+        ("verify you are human", "human_verification"),
+        ("please verify you are a human", "human_verification"),
+        ("prove you are human", "human_verification"),
+        ("making sure you're not a bot", "bot_challenge"),
+        ("making sure you are not a bot", "bot_challenge"),
+        ("performing security verification", "security_verification"),
+        ("complete the captcha", "captcha_challenge"),
+        ("solve the captcha", "captcha_challenge"),
+        ("enter the captcha", "captcha_challenge"),
+    ] {
+        if lower.contains(needle) {
+            return Some((needle, label));
+        }
+    }
+    None
+}
+
+fn has_supporting_challenge_signal(lower: &str, matched_needle: &str) -> bool {
+    const SIGNALS: [&str; 13] = [
+        "cloudflare",
+        "ray id",
+        "recaptcha",
+        "hcaptcha",
+        "turnstile",
+        "captcha",
+        "enable javascript",
+        "cookies",
+        "access denied",
+        "security check",
+        "bot detection",
+        "to continue",
+        "checking your browser",
+    ];
+    SIGNALS
+        .iter()
+        .any(|sig| !matched_needle.contains(sig) && lower.contains(sig))
 }
 
 fn challenge_reason(title: &str, text: &str) -> Option<&'static str> {
@@ -190,36 +242,78 @@ fn challenge_reason(title: &str, text: &str) -> Option<&'static str> {
     } else {
         None
     };
-    let body_hit = lower.as_deref().and_then(body_challenge_reason);
+    let strong_hit = lower.as_deref().and_then(strong_body_challenge_reason);
+    let weak_hit = lower.as_deref().and_then(weak_body_challenge_reason);
 
     let title_norm = title
         .trim()
         .to_ascii_lowercase()
         .trim_end_matches(['.', '…', '!', ' '])
         .to_string();
-    // Exact normalized interstitial titles only: an article titled "Just a Moment in Time"
-    // must not be rejected as a Cloudflare waiting page.
+    // Exact normalized interstitial titles only, AND require interstitial/challenge structure
+    // so e.g. a poem titled "Just a Moment" is not rejected as a Cloudflare waiting page.
     if title_norm == "just a moment" {
-        return Some("interstitial_title");
+        let interstitial_body = strong_hit.is_some()
+            || weak_hit.is_some()
+            || trimmed.is_empty()
+            || shell_reason(trimmed).is_some()
+            || (trimmed.len() <= 800
+                && lower.as_deref().is_some_and(|l| {
+                    [
+                        "cloudflare",
+                        "checking",
+                        "ray id",
+                        "security",
+                        "enable javascript",
+                        "cookies",
+                        "verif",
+                        "please wait",
+                        "waiting",
+                        "human",
+                        "bot",
+                    ]
+                    .iter()
+                    .any(|s| l.contains(s))
+                }));
+        if interstitial_body {
+            return Some("interstitial_title");
+        }
     }
     if title_norm == "attention required! | cloudflare"
         || title_norm.starts_with("attention required! | cloudflare")
     {
         return Some("cloudflare_challenge");
     }
-    if title_norm == "ddos-guard" && (trimmed.len() <= 2500 || body_hit.is_some()) {
+    if title_norm == "ddos-guard"
+        && (trimmed.len() <= 2500 || strong_hit.is_some() || weak_hit.is_some())
+    {
         return Some("ddos_guard");
     }
-    for (exact_title, label) in [
+    let challenge_title = [
         ("verify you are human", "human_verification"),
         ("human verification", "human_verification"),
         ("are you a robot", "bot_challenge"),
-    ] {
-        if title_norm == exact_title && (trimmed.len() <= 2500 || body_hit.is_some()) {
+    ]
+    .into_iter()
+    .find(|(exact, _)| title_norm == *exact)
+    .map(|(_, label)| label);
+    if let Some(label) = challenge_title
+        && (trimmed.len() <= 2500 || strong_hit.is_some() || weak_hit.is_some())
+    {
+        return Some(label);
+    }
+    if strong_hit.is_some() {
+        return strong_hit;
+    }
+    if let (Some((needle, label)), Some(low)) = (weak_hit, lower.as_deref()) {
+        let lines = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+        let compact_bare = trimmed.len() <= 240 && lines <= 4;
+        let corroborated = trimmed.len() <= 2000 && has_supporting_challenge_signal(low, needle);
+        if compact_bare || corroborated {
             return Some(label);
         }
     }
-    body_hit
+    None
 }
 
 fn static_page(
@@ -448,6 +542,7 @@ mod tests {
             "Price: 3.40",
             "Loading docks",
             "| Item |\n| --- |\n| Loading |",
+            "Is JavaScript required? JavaScript is required for the optional graph. The population was 9,384.",
         ] {
             assert_eq!(shell_reason(text), None);
         }
@@ -515,6 +610,39 @@ mod tests {
         );
         let long_article = format!("{} verify you are human", "real prose ".repeat(700));
         assert_eq!(challenge_reason("Security Notes", &long_article), None);
+        // B-02: poem titled "Just a Moment" and visitor guide mentioning a kiosk prompt
+        assert_eq!(
+            challenge_reason(
+                "Just a Moment",
+                "Dawn settles softly over the quiet harbor,\nlanterns fade as the ferry leaves the pier."
+            ),
+            None
+        );
+        assert_eq!(
+            challenge_reason(
+                "City Museum Visitor Guide",
+                "Opening hours: Tuesday to Sunday, 09:00-17:00.\n\
+                 At the lobby ticket kiosk, tap start and follow the verify you are human prompt.\n\
+                 Audio guides are included with admission and available at the front desk.\n\
+                 Lockers and stroller parking are located near the east entrance."
+            ),
+            None
+        );
+        // Genuine challenge controls must remain blocked
+        assert_eq!(
+            challenge_reason(
+                "Just a moment...",
+                "Ray ID: 89abcdef12345678 · Performance & security by Cloudflare"
+            ),
+            Some("interstitial_title")
+        );
+        assert_eq!(
+            challenge_reason(
+                "Security Check",
+                "Verify you are human before accessing this site. Ray ID: 1234abcd. Enable JavaScript and cookies."
+            ),
+            Some("human_verification")
+        );
     }
     #[test]
     fn computes_canonical_www_twin_for_public_domains_only() {

@@ -1,6 +1,6 @@
 # JayNet Browser
 
-**v0.4.4** · 2027-01-02 · Document `browser read` CLI options (`--allow`, `--timeout`, `--no-loopback`) and JayNet Orchestrator `v1.88+` integration details.
+**v0.4.5** · 2027-01-02 · Enforce exact Chromium navigation timeout (`B-01`), reduce false-positive challenge and script-shell rejections on ordinary prose (`B-02`/`B-03`), and expose `requested_url`/`final_url`/`title`/`status` in `browser open --json`.
 
 A local Chromium and Rust Markdown command-line client for named research sessions. It runs on its own
 or as a subprocess of [JayNet Orchestrator](https://github.com/jspawn/jaynet_orchestrator), independently of the installed H5i command. It does not

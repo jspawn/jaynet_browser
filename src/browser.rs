@@ -157,10 +157,20 @@ fn open(
         }
         return Err(error);
     }
-    let (final_url, _title, _status) = read_page_meta(&session, &url, 15);
+    let (final_url, title, status) = read_page_meta(&session, &url, 15);
     let session = bs::update_url_if_live(root, &session.id, &final_url).unwrap_or(session);
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&session)?);
+        let mut out = serde_json::to_value(&session)?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("requested_url".into(), Value::String(url));
+            obj.insert("final_url".into(), Value::String(final_url));
+            obj.insert("title".into(), Value::String(title));
+            obj.insert(
+                "status".into(),
+                status.map(Value::from).unwrap_or(Value::Null),
+            );
+        }
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
             "{} browser session {} on {}",
@@ -1305,7 +1315,9 @@ pub(crate) fn read_once(
     timeout_s: u64,
 ) -> anyhow::Result<ReadOnceOutput> {
     let home = tempfile::Builder::new().prefix("jaynet-read-").tempdir()?;
-    let step_timeout = timeout_s.saturating_add(10);
+    let nav_timeout = timeout_s.max(1);
+    let meta_timeout = timeout_s.min(10).max(5);
+    let snap_timeout = timeout_s.min(15).max(5);
     let session = start_proxy(
         home.path(),
         url,
@@ -1316,10 +1328,10 @@ pub(crate) fn read_once(
             expires_in: timeout_s.saturating_add(30).max(45),
         },
     )?;
-    let result = drive_to_bounded(home.path(), &session, url, step_timeout).and_then(|()| {
-        let (final_url, title, status) = read_page_meta(&session, url, step_timeout);
+    let result = drive_to_bounded(home.path(), &session, url, nav_timeout).and_then(|()| {
+        let (final_url, title, status) = read_page_meta(&session, url, meta_timeout);
         let (snapshot, limited) =
-            run_agent_browser_bounded(&session, &["snapshot".to_string()], step_timeout)?;
+            run_agent_browser_bounded(&session, &["snapshot".to_string()], snap_timeout)?;
         Ok(ReadOnceOutput {
             snapshot,
             limited,
@@ -1328,8 +1340,14 @@ pub(crate) fn read_once(
             status,
         })
     });
-    stop_engine(&session)?;
-    result
+    let stop_res = stop_engine(&session);
+    match result {
+        Ok(out) => {
+            stop_res?;
+            Ok(out)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 // File-backed I/O keeps inherited pipes from blocking wait after a daemon forks.
